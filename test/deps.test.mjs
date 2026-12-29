@@ -62,6 +62,21 @@ test('a BOM does not hide a dependency, in either direction', () => {
   // The other direction: a BOM'd manifest must not report its own metadata as a
   // dependency (the flat quoted-pair scan this replaced did exactly that).
   assert.deepEqual(addedDeps('package.json', BOM + pkg({}), BOM + pkg({}, { version: '2.0.0' })), [])
+  // Read as JSON, not guessed at: the fallback does not look inside `pnpm`.
+  assert.deepEqual(addedDeps('package.json', BOM + pkg({}), BOM + pkg({}, { pnpm: { overrides: { 'left-pad': '1.0.0' } } })), ['left-pad'])
+})
+
+// `pip freeze > requirements.txt` in Windows PowerShell 5, and pip reads it.
+test('a UTF-16 manifest declares the same dependencies', () => {
+  const read = (text, swap) => (swap ? Buffer.from(text, 'utf16le').swap16() : Buffer.from(text, 'utf16le')).toString('utf8')
+  for (const swap of [false, true]) {
+    for (const bom of [BOM, '']) {
+      assert.deepEqual(addedDeps('requirements.txt', read(`${bom}flask==1.0\r\n`, swap), read(`${bom}six\r\nflask==1.0\r\n`, swap)), ['six'])
+      assert.deepEqual(parseDeps('requirements.txt', read(`${bom}six`, swap)), ['six'])
+      assert.deepEqual(parseDeps('requirements.txt', `${bom}six`), ['six'])
+    }
+    assert.deepEqual(addedDeps('package.json', pkg({}), read(BOM + pkg({ 'left-pad': 'latest' }), swap)), ['left-pad'])
+  }
 })
 
 test('a BOM does not hide a dependency however the range is spelled', () => {

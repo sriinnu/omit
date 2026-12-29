@@ -16,7 +16,7 @@
 // the draft and cross-checked against the tree.
 import { readFileSync, lstatSync, statSync } from 'node:fs'
 import { join } from 'node:path'
-import { git, fileAtRevision, parseNumstat, readBaseline, repoRootStrict, snapshotTree } from '../lib/git.mjs'
+import { git, fileAtRevision, numstatOf, readBaseline, repoRootStrict, snapshotTree, untrackedFiles } from '../lib/git.mjs'
 import { isManifest, addedDeps } from '../lib/deps.mjs'
 import { object } from '../lib/mode.mjs'
 
@@ -54,16 +54,6 @@ function subagentEdited(path) {
   }
 }
 
-// Text, or null when there is nothing to count (binary, unreadable, gone).
-function readText(path) {
-  try {
-    const text = readFileSync(path, 'utf8')
-    return text.includes('\0') ? null : text
-  } catch {
-    return null
-  }
-}
-
 // omit counts a file's lines the way an editor does: a trailing newline ends the
 // last line rather than starting an empty one.
 const lineCount = (text) => {
@@ -74,34 +64,26 @@ const lineCount = (text) => {
 
 // Everything `omit audit` counts, per file: tracked changes (staged or not —
 // `git diff HEAD` sees both) plus untracked files, which `git diff` cannot see
-// and which are most of a working tree mid-session. Binary and unreadable files
-// carry no line counts and are left out, which is the same choice audit makes —
-// that is what lets a draft pasting audit's verdict match unchanged.
+// and which are most of a working tree mid-session. A binary file carries no line
+// counts, and one that is gone is not in audit's file count either.
 function changeSet(root, base) {
   const rows = []
-  let binaries = 0
   // A baseline snapshot already holds the untracked files, and omit's own
   // directory is left out by pathspec, the way `omit audit --session` does.
   const range = base ? [base, snapshotTree(root), '--', '.', ':(exclude).omit'] : ['HEAD']
-  for (const row of parseNumstat(git(root, ['diff', '--numstat', '-z', '-M', ...range]))) {
-    if (row.added === '-') {
-      binaries++
-      continue
-    }
-    rows.push({ rel: row.path, oldRel: row.oldPath, added: +row.added, deleted: +row.deleted })
+  for (const row of numstatOf(root, range)) {
+    const binary = row.added === '-'
+    if (binary && !lstatSync(join(root, row.path), { throwIfNoEntry: false })) continue
+    rows.push({ rel: row.path, oldRel: row.oldPath, added: binary ? 0 : +row.added, deleted: binary ? 0 : +row.deleted, binary })
   }
-  if (base) return { rows, binaries }
-  for (const rel of git(root, ['ls-files', '--others', '--exclude-standard']).split('\n').filter(Boolean)) {
-    // omit's own bookkeeping is not the change, and audit skips it the same way —
-    // that is what lets a draft pasting audit's verdict match this count.
-    // omitted: the same for a tracked .omit/ change, which audit does count; the
-    // caller excludes it from `changed` and keeps this set for that comparison.
-    if (rel.startsWith('.omit/')) continue
-    const text = readText(join(root, rel))
-    if (text === null) continue
-    rows.push({ rel, oldRel: rel, added: lineCount(text), deleted: 0 })
+  if (base) return rows
+  // omitted: leaving out a tracked .omit/ change here, which audit does count; the
+  // caller excludes it from `changed` and keeps this set for that comparison.
+  for (const { path, text, binary, error } of untrackedFiles(root)) {
+    if (error) continue // the draft cannot report on a file nobody can read
+    rows.push({ rel: path, oldRel: path, added: binary ? 0 : lineCount(text), deleted: 0, binary })
   }
-  return { rows, binaries }
+  return rows
 }
 
 // The counts the report is checked against. `files` is the size of the set, so
@@ -114,14 +96,18 @@ function counts(root, rows, base) {
     added += r.added
     deleted += r.deleted
     if (!isManifest(r.rel)) continue
-    const after = readText(join(root, r.rel)) ?? '' // deleted or unreadable: declares nothing
+    let after = '' // deleted or unreadable: declares nothing
+    try {
+      after = readFileSync(join(root, r.rel), 'utf8')
+    } catch {}
     const before = fileAtRevision(root, base ?? 'HEAD', r.oldRel)
     // `{failed:true}` is not an empty manifest: reading it as one would turn
     // every dependency it declares into a "new" one.
     if (before.failed) throw new Error(`git could not read ${r.oldRel} at ${base ?? 'HEAD'} (${before.reason}) — the new-dependency count would be a guess`)
     deps += addedDeps(r.rel, before.present ? before.text : '', after).length
   }
-  return { files: rows.length, added, deleted, deps }
+  const binaries = rows.filter((r) => r.binary).length
+  return { files: rows.length - binaries, binaries, added, deleted, deps }
 }
 
 // The draft is untrusted input like the ledger: a symlink to /dev/zero (or any
@@ -185,9 +171,10 @@ function main() {
   const baseline = readBaseline(root)
   const base = baseline && typeof data.session_id === 'string' && baseline.session === data.session_id ? baseline.tree : null
   const auditCmd = base ? '`omit audit --session`' : '`omit audit`'
-  const { rows, binaries } = changeSet(root, base)
+  const rows = changeSet(root, base)
   const changed = rows.filter((r) => !r.rel.startsWith('.omit/'))
-  if (changed.length === 0) process.exit(0)
+  const texts = changed.filter((r) => !r.binary)
+  if (texts.length === 0) process.exit(0)
 
   const actual = counts(root, changed, base)
   // The agent gets one retry (stop_hook_active ends the gate after it), so the
@@ -209,7 +196,7 @@ function main() {
   }
 
   // A draft older than the newest edit describes a tree that no longer exists.
-  const newestEdit = Math.max(...changed.map((r) => statSync(join(root, r.rel), { throwIfNoEntry: false })?.mtimeMs ?? 0))
+  const newestEdit = texts.reduce((newest, r) => Math.max(newest, statSync(join(root, r.rel), { throwIfNoEntry: false })?.mtimeMs ?? 0), 0)
   if (draft.mtimeMs < newestEdit) {
     refuse(
       'omit: the Final Draft is older than the newest edit — it reports a tree that no longer exists.\n' +
@@ -231,14 +218,16 @@ function main() {
     )
   }
 
+  // audit's "across N files" includes the binary ones; a draft may state either.
+  const filesMatch = (c) => report.files === c.files || report.files === c.files + c.binaries
   const wrong = []
-  if (report.files !== actual.files) wrong.push(`  files touched: draft says ${report.files}, the tree has ${actual.files}`)
+  if (!filesMatch(actual)) wrong.push(`  files touched: draft says ${report.files}, the tree has ${actual.files}`)
   if (report.lines[0] !== actual.added || report.lines[1] !== actual.deleted) {
     wrong.push(`  lines: draft says +${report.lines[0]} −${report.lines[1]}, the tree has +${actual.added} −${actual.deleted}`)
   }
   if (report.deps !== actual.deps) wrong.push(`  new dependencies: draft says ${report.deps}, the tree has ${actual.deps}`)
   if (wrong.length === 0) {
-    if (binaries > 0) console.error(`omit: note — ${binaries} changed file(s) are binary; no line counts describe them.`)
+    if (actual.binaries > 0) console.error(`omit: note — ${actual.binaries} changed file(s) are binary; no line counts describe them.`)
     process.exit(0)
   }
 
@@ -250,7 +239,7 @@ function main() {
   // other mismatch, where the draft is simply stating a number the tree
   // contradicts.
   const audited = counts(root, rows, base)
-  if (report.files === audited.files && report.lines[0] === audited.added && report.lines[1] === audited.deleted && report.deps === audited.deps) {
+  if (filesMatch(audited) && report.lines[0] === audited.added && report.lines[1] === audited.deleted && report.deps === audited.deps) {
     console.error(
       "omit: note — the Final Draft matches `omit audit`'s counts, which include omit's own tracked files under .omit/.\n" +
         'The gate counts the change itself; the difference is omit\'s bookkeeping, not your work.'

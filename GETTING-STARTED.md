@@ -106,7 +106,7 @@ Rule files are advisory outside Claude Code. These two are not:
 npx @sriinnu/omit hook install
 ```
 
-Adds the omit gate to `.git/hooks/pre-commit`: commits containing secrets or TLS-verification bypass are refused in every repo, and in a repo that adopted omit (`.omit/` tracked, or `git config omit.enforce true`) so are injection-prone lines, uncited new dependencies and lint failures, whether Claude, Cursor, Copilot, or a human wrote them. The gate runs the repo's receipts and linter; set `OMIT_NO_EXEC=1` in a repo you haven't read.
+Adds the omit gate to `.git/hooks/pre-commit` and `.git/hooks/pre-merge-commit`: commits and merges containing secrets or TLS-verification bypass are refused in every repo, and in a repo that adopted omit (`.omit/` tracked, or `git config omit.enforce true`) so are injection-prone lines, uncited new dependencies and lint failures, whether Claude, Cursor, Copilot, or a human wrote them. The gate runs the repo's receipts and linter; set `OMIT_NO_EXEC=1` in a repo you haven't read.
 
 ```yaml
 # .github/workflows/omit.yml
@@ -120,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: sriinnu/omit@v0.9.0
+      - uses: sriinnu/omit@v0.10.0
 ```
 
 Comments the verdict (net lines, new deps, hazards, lint) on every PR.

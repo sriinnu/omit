@@ -4,18 +4,19 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { untrackedFiles } from '../lib/git.mjs'
 
 const CLI = fileURLToPath(new URL('../bin/omit.mjs', import.meta.url))
 // No global config: a developer's commit signing must not leak into the fixture.
 const ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' }
 
-// Secrets have no override — `omit-allow:` quiets an injection finding, never a
-// secret one — so a fixture that needs a key-shaped string builds it from
-// fragments. A literal would make this file uncommittable by its own scanner.
+// `omit-allow:` quiets an injection finding, never a secret one, and an
+// allowlist entry would have to follow every edit. So a fixture that needs a
+// key-shaped string builds it from fragments.
 const KEY = `AKIA${'ABCDEFGHIJKLMNOP'}`
 
 // The developer's global git signs commits, so every fixture commit carries its
@@ -75,10 +76,10 @@ test('gate blocks a secret in a staged file', () => {
 // receipts". Raw counts only now.
 test('the verdict carries no score', () => {
   const { dir } = repo()
-  writeFileSync(join(dir, 'a.js'), '// omitted: nothing worth recording\n')
+  writeFileSync(join(dir, 'a.js'), '// omitted: nothing worth recording\n// load-bearing: this line\n')
   const r = omit(dir, ['audit'])
   assert.doesNotMatch(r.stdout, /score/i)
-  assert.match(r.stdout, /footnotes: 1 recorded/)
+  assert.match(r.stdout, /footnotes: 1 recorded · load-bearing: 1 marked/)
 })
 
 test('a new dependency in a new untracked manifest is reported', () => {
@@ -290,7 +291,7 @@ test('a dependency-shaped file omit cannot parse is reported, not read as a clea
   assert.doesNotMatch(r.stdout, /new deps: 0 ✅/)
   assert.match(r.stdout, /new deps: 0 \(1 dependency-shaped file not parsed\)/)
   assert.match(r.stdout, /unparsed deps: setup\.py/)
-  assert.match(omit(dir, ['audit', '--markdown']).stdout, /unparsed deps: setup\.py/)
+  assert.match(omit(dir, ['audit', '--markdown']).stdout, /unparsed deps: `setup\.py`/)
   assert.match(omit(dir, ['audit', '--json']).stdout, /"unparsed": \[\s*"setup\.py"\s*\]/)
 })
 
@@ -549,4 +550,76 @@ test('margin reports an injection line without failing; a secret still fails; of
   writeFileSync(join(dir, 'real.js'), `const k = "${KEY}"\n`)
   run(['add', '-A'])
   for (const env of [{ OMIT_MODE: 'margin' }, { OMIT_MODE: 'off' }, { OMIT_OFF: '1' }]) assert.equal(omit(dir, ['gate'], env).status, 1)
+})
+
+test('audit reads every untracked file as git would store it', () => {
+  const { dir, run } = repo()
+  mkdirSync(join(dir, 'folder'))
+  writeFileSync(join(dir, 'folder', 'a.js'), 'one\n')
+  run(['add', '-A'])
+  run([...IDENTITY, 'commit', '-q', '-m', 'folder'])
+  writeFileSync(join(dir, 'x.bin'), `\0\nconst k = "${KEY}"\n`)
+  symlinkSync('folder', join(dir, 'to-folder'))
+  symlinkSync('nowhere', join(dir, 'to-nothing'))
+  mkdirSync(join(dir, 'nested'))
+  execFileSync('git', ['init', '-q', '.'], { cwd: join(dir, 'nested'), env: ENV })
+  writeFileSync(join(dir, 'nested', 'b.js'), 'two\n')
+  execFileSync('git', ['add', '-A'], { cwd: join(dir, 'nested'), env: ENV })
+  execFileSync('git', [...IDENTITY, 'commit', '-q', '-m', 'inner'], { cwd: join(dir, 'nested'), env: ENV })
+  const r = omit(dir, ['audit', '--json', '--fail-on', 'gate'])
+  assert.equal(r.status, 1, r.stderr)
+  const v = JSON.parse(r.stdout)
+  assert.deepEqual(v.hazards.map((h) => `${h.path}:${h.line}`), ['x.bin:2'])
+  assert.deepEqual(v.files.map((f) => [f.path, f.added, f.binary ?? false]), [['to-folder', 1, false], ['to-nothing', 1, false], ['x.bin', 0, true]])
+  // The key is in no commit, so the advice starts with taking it out.
+  assert.match(r.stderr, /take it out; if it is already committed, rewrite the commits/)
+})
+
+test('a name in the markdown verdict is code, whatever it is made of', () => {
+  const { dir } = repo()
+  mkdirSync(join(dir, 'src', '__tests__'), { recursive: true })
+  for (const name of ['src/__tests__/x.js', 'src/a`b.js', 'src/@someone.js']) writeFileSync(join(dir, name), `const k = "${KEY}"\n`)
+  const md = omit(dir, ['audit', '--markdown']).stdout
+  for (const shown of ['`src/__tests__/x.js:1`', '``src/a`b.js:1``', '`src/@someone.js:1`']) assert.ok(md.includes(shown), `${shown} not in:\n${md}`)
+  assert.match(omit(dir, ['audit']).stdout, / src\/__tests__\/x\.js:1 /) // plain text stays plain
+})
+
+test('an untracked file nobody can read stops the audit, and is named', { skip: (process.platform === 'win32' || process.getuid() === 0) && 'every file is readable here' }, () => {
+  const { dir } = repo()
+  writeFileSync(join(dir, 'locked.js'), 'one\n')
+  chmodSync(join(dir, 'locked.js'), 0)
+  const r = omit(dir, ['audit'])
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /could not read locked\.js/)
+  assert.equal(r.stdout, '')
+})
+
+test('untracked files are read one at a time, and one too large to read is named', () => {
+  const { dir } = repo()
+  for (const name of ['a.js', 'b.js', 'c.js']) writeFileSync(join(dir, name), `${name}\n`)
+  const files = untrackedFiles(dir)
+  assert.equal(files.next().value.text, 'a.js\n')
+  rmSync(join(dir, 'b.js')) // not read yet, so it is simply gone
+  assert.equal(files.next().value.path, 'c.js')
+  assert.ok(files.next().done)
+  writeFileSync(join(dir, 'model.bin'), '')
+  truncateSync(join(dir, 'model.bin'), 540 * 2 ** 20) // takes no room on disk
+  const r = omit(dir, ['audit'])
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /could not read model\.bin — it is larger than about 512 MB/)
+})
+
+test('a new dependency in a UTF-16 manifest is reported, and blocks an adopted repo', () => {
+  const { dir, run } = repo()
+  adopt(run)
+  const utf16 = (text) => Buffer.from('\ufeff' + text, 'utf16le')
+  writeFileSync(join(dir, 'requirements.txt'), utf16('flask==1.0\r\n'))
+  run(['add', '-A'])
+  run([...IDENTITY, 'commit', '-q', '-m', 'pins'])
+  writeFileSync(join(dir, 'requirements.txt'), utf16('flask==1.0\r\nleft-pad==1.0\r\n'))
+  assert.match(omit(dir, ['audit']).stdout, /new deps: 1/)
+  run(['add', '-A'])
+  const r = omit(dir, ['gate'])
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /left-pad/)
 })

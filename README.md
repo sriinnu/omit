@@ -45,13 +45,13 @@ npm install -g @sriinnu/omit    # published with provenance
 
 Or, with Homebrew, `brew install sriinnu/tap/omit`.
 
-Then, in each repo, install the pre-commit gate (it checks every commit, whatever agent wrote it):
+Then, in each repo, install the commit gate (it checks every commit and every merge, whatever agent made it):
 
 ```sh
 omit hook install
 ```
 
-Install globally for the gate. `npx @sriinnu/omit` works for anything else, but it costs about 3 seconds per commit and hangs offline. `omit hook install` writes `omit gate` into `.git/hooks/pre-commit` when `omit` is on your PATH, and an `npx -y` call pinned to the installed version otherwise.
+Install globally for the gate. `npx @sriinnu/omit` works for anything else, but it costs about 3 seconds per commit and hangs offline. `omit hook install` writes `omit gate` into `.git/hooks/pre-commit` and `omit gate --merge` into `.git/hooks/pre-merge-commit`, the hook git runs for a merge it commits itself. It writes the bare `omit` when that is on your PATH, and an `npx -y` call pinned to the installed version otherwise. Run it again after an upgrade: it repairs a hook an older omit wrote.
 
 Then give your agent the discipline and the live hooks. In Claude Code (skill, `/omit`, `/omit-edit` and every hook):
 
@@ -103,6 +103,42 @@ Set the mode with `/omit <mode>` in Claude Code or `omit mode <mode>` in a shell
 Placeholders AWS publishes in its own docs (the `…EXAMPLE` access key ID and its example secret key) are not leaks. Any other key is.
 
 Injection patterns are not checked in docs (`*.md`, `*.mdx`, `*.rst`, `*.txt`, `docs/`), vendored and minified code (`vendor/`, `third_party/`, `*.min.js`, `*.min.css`) or lockfiles. Secrets and TLS bypass are still read there. `omit`'s own `.omit/` directory is exempt from the hazard scan, because the ledger holds evidence strings by construction. Running its snippets is what `OMIT_HOOK_EXEC` gates.
+
+### Secrets in the commit gate
+
+Each finding says where it is and why, never what it found: `path:line  type [rule] reason` (the hazard sentinel puts the rule first and counts lines within the edit). No part of the line is shown, in the gate, `omit check`, the hazard sentinel or `omit audit` (text, `--json`, `--markdown`). A mask would have to find every value to hide it, and a line can hold one no rule names (a PEM body under its header, the second half of a key pair). A file name holding a newline, another control character or a quote is printed quoted, as git does, so it cannot start a line of its own in a log or a PR comment.
+
+A credential-named field copied from the same-named field of another object names a value, it does not hold one: `apiKey: input.apiKey,`, `password: cfg.password,`, `api_key = settings.API_KEY`. That shape passes in code files only (JS/TS, Python, Ruby, Go, Rust, Java, Kotlin, Swift and similar), when the value is a member expression whose last segment is the field's own name (case-insensitive, ignoring `_` and `-`), and when no part of it looks like a token (a 16+ character segment mixing letters and digits, or a long high-entropy one). A bare identifier is still flagged (`apiKey: OPENAI_API_KEY,` included), because a literal is written the same way. In YAML, `.env` and other config the same text is the value, so it is still flagged. Quoted literals are always flagged. The check reads one line at a time and cannot see that a line sits inside a multi-line string; requiring the value to repeat the field's name keeps that harmless.
+
+A merge being committed is judged only on its own changes: the lines that differ from every parent, which is what the resolution introduced. A binary file, a UTF-16 file, or one an attribute hides from `git diff` is read like any other. One file cannot be scanned, and blocks, when its change is more than about 512 MB (removed lines included) or the file itself is over 1 GB, which git makes no diff of. A merge that only brings such a file along is not blocked by it, unless a commit that adds it is not published yet. `omit audit` stops at an untracked file of more than about 512 MB, and names it. What the other branch brings was gated where it was committed, unless it was not: a branch committed with `--no-verify`, or under an empty hooks path. So each incoming commit that is on no remote yet is also scanned on its own change, for secrets and TLS bypass, including one a later commit removed. Every other commit is judged on everything it stages.
+
+- **If an incoming commit is what blocks,** restaging cannot help, and pushing that branch would publish the secret. Rewrite those commits on their own branch and rotate any real key.
+- **"On a remote"** means that some ref under `refs/remotes/` reaches the commit. omit makes no network call, so that is what the last fetch or push recorded. A ref whose branch the remote has since deleted still counts, and so does one written by hand.
+- **Incoming commits are judged by HEAD's allowlist,** not the branch's. A reviewed fixture on a branch you have not pushed blocks the merge until its entry is committed on your side.
+- **The scan is one pass over the incoming history.** A thousand small commits took about a second here; the time grows with the lines they add. From a thousand on, omit says how many it is scanning before it starts.
+
+Git runs `pre-commit` for a merge you commit yourself (a conflict, or `--no-commit`), where omit reads the other parents from `MERGE_HEAD`. A clean `git merge` runs `pre-merge-commit` instead, before `MERGE_HEAD` exists; the parents are then named only by `GITHEAD_<sha>` environment variables. omit reads those only under `omit gate --merge`, because anyone can set a variable. `omit hook install` sets up both, and says what to change where it cannot: one script behind both names, a hook that is not a shell script, or a `pre-merge-commit` that runs `pre-commit`, as git's own sample does. If your own hook manager runs one script for both, have it pass `--merge` when it runs as `pre-merge-commit`; without the flag a clean merge is judged as an ordinary commit, every incoming line included. A fast-forward creates no commit and runs neither hook; `omit gate --range` in CI covers it.
+
+**Reviewed fixtures.** A test that has to carry a secret-shaped literal can be let through, one exact line at a time, by `.omit-allowlist` at the repo root. The format is the same as git-danger-hook's allowlist:
+
+```
+# PATH|SHA256|REASON
+#   PATH    one file, repo-relative: letters, digits and . _ @ + - / only,
+#             no leading /, no . or .. segments
+#   SHA256  sha256 of the line with leading/trailing whitespace trimmed, no newline:
+#             printf '%s' '<trimmed line>' | shasum -a 256
+#   REASON  why this literal is safe, in words; required
+```
+
+- A finding is let through only when its path matches an entry exactly and the hash of that exact trimmed line matches. Any edit to the line brings the finding back. It covers secret rules only; injection and TLS lines keep `omit-allow: <reason>`.
+- Each suppression is printed as a note (`omit: note: path:line [rule] allowlisted by .omit-allowlist line N: reason`) and listed under `allowlisted` in `--json`. It is never silent.
+- The change is judged by the committed allowlist: HEAD's for the pre-commit gate and `omit audit --session`, the base revision's for `--range` and `omit audit --base`. An entry added in the same commit or PR as the line it covers does not count yet, so an agent cannot approve its own fixture in one step.
+- Locally that separation is a speed bump, not a boundary. Commit the entry, stage the line, run `git commit --amend`, and the two end up in one commit the pre-commit gate passed. The boundary is `omit gate --range` in CI, which judges by the base's allowlist and blocks that commit. Under CI, the entry and the line it covers land in two PRs: the entry first, the fixture after it is merged.
+- An entry names a path, so it does not follow a renamed file. Only added lines are judged, so a plain rename passes; the next edit to that line needs an entry under the new name.
+- A file whose name has spaces, brackets or non-ASCII letters (`app/[id]/page.tsx`) cannot be allowlisted. The format is shared with git-danger-hook, which reads it the same way.
+- A reason must hold at least one letter or digit, in any script.
+- The line is hashed as text, so in a UTF-16 file a plain ASCII line needs nothing special. One with any other character there (an accent, a curly quote, a dash), or a line of a binary file that holds NUL bytes or bytes that are not text, has no hash `printf` can make, so in practice it cannot be allowlisted.
+- A commit or PR that leaves a malformed entry in the file is blocked; an entry is never skipped. If a malformed file is already committed, no exception applies until it is repaired, and the commit that repairs or deletes it goes through.
 
 ## The discipline
 
@@ -167,7 +203,7 @@ A receipt in the old prose shape, or a `tried` entry that cites a file, reads as
   - Waive one with a trailing comment that carries a real reason: `# omit-allow: <reason>`. The bare token, a token in a string literal and a reason-less marker are ignored.
 - **Dep sentinel.** A new dependency in a manifest with no verified receipt is objected to. Each omission the receipt says was tried is re-checked; if one applies, the dependency is refused.
 - **Hazard sentinel.** Blocks hardcoded keys and injection-prone patterns (string-built SQL, `eval`, shell concatenation, `innerHTML`, unsafe deserialization), judged on the lines an edit adds.
-  - Secrets have no override: the secret rules run before any marker is read. Injection lines take a trailing `# omit-allow: <reason>`.
+  - Secrets have no inline override: the secret rules run before any marker is read. Injection lines take a trailing `# omit-allow: <reason>`. The one exception to a secret rule is an exact line in a committed [`.omit-allowlist`](#secrets-in-the-commit-gate), which only the commit gate, `omit audit` and CI read; this sentinel does not.
 - **Leak sentinel.** Blocks a shell command that would print an existing secret to stdout: Keychain, `secret-tool`, `pass`, `gpg -d`, 1Password, Vault, AWS, GCP, Azure and kubectl secret CLIs, bare `env` or `printenv`, `env | grep` for a KEY, TOKEN or SECRET variable, and `cat` of a `.env`, `credentials`, `*.pem` or `id_rsa` file. Also blocks a live key typed into the command line.
   - The same goes for the Read tool opening such a file and Grep printing its lines. Redirecting to a file or piping to a non-printing sink (clipboard, `--password-stdin`) is safe: the goal is to keep secrets out of the transcript, not off disk.
 - **TLS rules.** A rule set inside the command and hazard sentinels, not a hook of its own. Switching certificate verification off (environment flags, `curl` and `wget` options, npm, git and pip settings, a verify flag set false in code) is blocked, with the fix that works: trust the proxy's CA (`NODE_EXTRA_CA_CERTS`, `npm config set cafile`, `REQUESTS_CA_BUNDLE`, `git config http.sslCAInfo`, `curl --cacert`). A reviewed line takes `# omit-allow: <reason>`.
@@ -193,7 +229,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: sriinnu/omit@v0.9.0
+      - uses: sriinnu/omit@v0.10.0
         with: { gate: true, fail-on: secret }
 ```
 
@@ -211,8 +247,10 @@ The comment carries the same rows as the verdict in the first example, as markdo
 A pre-commit hook runs as the agent it checks, so CI recomputes the verdict. `omit gate --range <base>..<head>` (or `--base <ref>`, meaning `<ref>..HEAD`) checks each commit against its first parent, so a secret added in one commit and removed in the next still fails.
 
 - **Adoption and mode come from the base revision's tree only**, not the head, `OMIT_MODE` or git config. A PR that sets `.omit/mode` to `off` or deletes `.omit/` is still gated by the base's rules.
-- **A merge commit** is judged on the lines new relative to all its parents, so a clean merge adds nothing.
-- **`--json` prints a versioned verdict**: `omitVersion`, `rulesHash` (sha256 of the rule files), `base`, `head`, `adopted`, `mode`, `exec`, `ok` and `findings`, with sorted keys and no timestamps or paths, byte-identical for the same inputs. `exec: false` marks a run with `OMIT_NO_EXEC` set, where receipts and the linter did not run.
+- **A merge commit** is judged on the lines new relative to all its parents, so a clean merge adds nothing. A dependency counts for a merge when the result declares it and no parent does.
+- **Commits are read as a push would send them.** A local `git replace`, or a grafts file, changes nothing omit reads: no commit, file, manifest or allowlist.
+- **The base's `.omit-allowlist` judges the range.** One the range adds or edits is checked (a malformed one fails) but not used.
+- **`--json` prints a versioned verdict**: `omitVersion`, `rulesHash` (sha256 of the rule files), `base`, `head`, `adopted`, `mode`, `exec`, `ok`, `findings` (each hazard with its repo-relative `path` and `line`), `allowlisted` and `merge` (for a merge being committed, its other parents and how many incoming commits were scanned; otherwise `null`), with sorted keys and no timestamps or absolute paths, byte-identical for the same inputs. `exec: false` marks a run with `OMIT_NO_EXEC` set, where receipts and the linter did not run.
 - The head must be the checked-out commit, because receipts and lint read the working tree.
 
 This repo runs the range in its own workflow, [omit-gate.yml](.github/workflows/omit-gate.yml), as a job named `omit-gate`. It uses `pull_request_target`, because on `pull_request` GitHub runs the PR's own copy of the workflow and a PR could keep the job name and swap in steps that pass. `pull_request_target` runs the base branch's definition. That trigger has a write-capable token and secrets, so the job has `contents: read` only, checks the PR out as inert files, and runs omit from the base branch's checkout with `OMIT_NO_EXEC=1`. It never installs or runs anything from the PR.
@@ -227,7 +265,8 @@ A table of mechanisms invites you to read it as a guarantee. It isn't one. Each 
 
 - **The gate runs a repo's own code by default.** `omit gate` runs an adopted repo's receipts (`run` snippets) and its linter. In a repo you cloned, that is someone else's code running as you on your first commit. Set `OMIT_NO_EXEC=1` for repos you haven't read. Range mode in CI already runs with execution off.
 - **Writes whose path can't be read out of the command reach no file sentinel.** `python -c "open('f','w').write(...)"`, `curl -o f`, `node -e fs.writeFileSync`. A literal secret in such a command is still caught by the command-text scan; its injection patterns are not. The same goes for a file rewritten through a tool no sentinel is wired to. A shell parser would close this, and a wrong shell parser is worse than none, so omit leaves it out.
-- **`omit gate` is a git hook.** `git commit --no-verify` skips it (the command sentinel stops an agent from running that, not a person), and `core.hooksPath` shadows it. `omit audit` and `omit gate` report the shadowing in the verdict. `omit hook install` always writes `.git/hooks/pre-commit` and warns when `core.hooksPath` means git won't run it. Nothing can stop you bypassing your own pre-commit hook.
+- **`omit gate` is a git hook.** `git commit --no-verify` skips it (the command sentinel stops an agent from running that, not a person), and `core.hooksPath` shadows it. `omit audit` and `omit gate` report the shadowing in the verdict. `omit hook install` always writes into `.git/hooks` and warns when `core.hooksPath` means git won't run what it wrote. Nothing can stop you bypassing your own pre-commit hook.
+- **The local merge check trusts the repository it runs in.** A hand-written `MERGE_HEAD`, `omit gate --merge` run by hand, or a hand-made ref under `refs/remotes/` can pass lines off as another parent's, or a commit off as published. Lines passed off that way get no injection, dependency or lint check here. It is early feedback for an honest repo. `omit gate --range` in CI reads the commits themselves and is the boundary.
 - **The dependency allowlist is short.** `setup.py`, `build.gradle`, `Package.swift` and `*.csproj` are dependency-shaped and unparsed. A change to one is reported (`unparsed deps: …`) and suppresses the `✅` on the deps row, but the gate does not fail on it, because a `setup.py` in a repo is not evidence of anything.
 - **The lint sentinel runs your linter in your session**, which executes your lint config: the same trust as running `npm run lint` yourself. The Action runs neither the linter nor a PR's receipts (untrusted code) unless you set `exec: true`.
 - **Receipt evidence is bound to its claim textually.** A snippet that names a symbol without calling it passes. Proving otherwise would mean the verifier writing the snippet, and then it tests the verifier.
@@ -253,7 +292,7 @@ A hook install from a local checkout writes that checkout's absolute paths, whic
 ```
 omit init [agents|claude|cursor|cline|windsurf|copilot|skill|codex|takumi|all]   # never overwrites
 omit init --check                 # report installed rule files that drifted from this version; writes nothing
-omit hook install                 # git pre-commit gate
+omit hook install                 # the git gate: pre-commit and pre-merge-commit
 omit hook install claude|codex|ribhu [--context]   # live sentinels inside that agent
 omit hook run <hook>              # run one hook on a payload from stdin
 omit mode [margin|redline|rewrite|off]             # print or set the enforcement mode
@@ -269,6 +308,7 @@ omit audit --session              # counted from when the agent session began; n
 omit audit --json | --markdown    # other formats
 omit audit --fail-on secret|hazard|gate   # exit 1 on secrets, any hazard, or what the gate would block
 omit gate                         # the pre-commit check on the staged diff
+omit gate --merge                 # the same from pre-merge-commit, for a merge git commits itself
 omit gate --range <base>..<head> [--json]  # every commit in the range, judged by the base's adoption and mode
 omit gate --base <ref>            # same as --range <ref>..HEAD
 omit check <files>                # hazard-scan specific files
