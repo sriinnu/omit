@@ -6,21 +6,24 @@
 //   omit audit [--base <ref>|--session] [--json|--markdown] [--fail-on <none|secret|hazard|gate>]  net diff, new deps, hazards
 //   omit init --check                                     report rule files that drifted from this omit version
 //   omit check <file...>                                  hazard-scan specific files
-//   omit gate [--range <base>..<head>|--base <ref>] [--json]  audit the staged diff, or every commit in a range with the base's adoption and mode. Always blocks secrets and TLS bypass; injection, uncited deps, refuted receipts and lint only in repos that adopted omit (.omit/ tracked, or git config omit.enforce true), per mode
+//   omit gate [--merge|--range <base>..<head>|--base <ref>] [--json]  audit the staged diff, or every commit in a range with the base's adoption and mode. Always blocks secrets and TLS bypass; injection, uncited deps, refuted receipts and lint only in repos that adopted omit (.omit/ tracked, or git config omit.enforce true), per mode. --merge is for the pre-merge-commit hook
 //   omit verify                                           re-check every claim in .omit/receipts.jsonl
 //   omit leak "<cmd>"                                     would this command print a real secret to stdout?
-//   omit hook install                                     add the gate to .git/hooks/pre-commit
+//   omit hook install                                     add the gate to .git/hooks/pre-commit and pre-merge-commit
 //   omit hook install codex                                write .codex/hooks.json (live sentinels inside Codex CLI)
 //   omit hook install ribhu                               write .ribhu/hooks.json (live sentinels inside Ribhu)
 //   omit hook run <hook>                                  run one of omit's hooks on the payload on stdin
 //   omit mode [margin|redline|rewrite|off]                print the enforcement mode, or set it
 //   omit codemode run [file]                              run one sandboxed script over read-only repo tools (stdin without a file)
 //   omit codemode                                         the same, as an MCP server on stdio
-import { accessSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, chmodSync } from 'node:fs'
-import { delimiter, dirname, join } from 'node:path'
+import { accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync, chmodSync } from 'node:fs'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isManifest, addedDeps, unparsedDependencyFile } from '../lib/deps.mjs'
-import { git, probe, repoRoot, fileAtRevision, GitError, parseNumstat, readBaseline, snapshotTree, addedLinesOf } from '../lib/git.mjs'
+import { git, probe, repoRoot, fileAtRevision, GitError, readBaseline, snapshotTree, untrackedFiles } from '../lib/git.mjs'
+import { changeOf, commitChanges, commitsIn } from '../lib/change.mjs'
+import { oneLine, showPath } from '../lib/show.mjs'
+import { ALLOWLIST, AllowlistError, allowFor, parseAllowlist } from '../lib/allowlist.mjs'
 import { LEDGER, verifyLedger, newDepCitations } from '../lib/receipts.mjs'
 import { findHazards, isInjectionExempt, MAX_COMMAND, TOO_LONG } from '../lib/hazards.mjs'
 import { lintFiles, lintIndex } from '../lib/lint.mjs'
@@ -152,10 +155,12 @@ function contentOf(root, path, staged) {
   }
 }
 
-// A file's lines, or null when it isn't text to be counted (binary, unreadable).
-function readLines(root, path) {
-  const text = contentOf(root, path, false)
-  return text === null || text.includes('\0') ? null : splitLines(text)
+// Whether the change leaves a file at this path, without reading it: the file may
+// be larger than one string holds, and one git process per path is slow.
+function presentIn(root, staged) {
+  if (!staged) return (path) => lstatSync(join(root, path), { throwIfNoEntry: false }) !== undefined
+  const index = new Set(git(root, ['ls-files', '-z']).split('\0'))
+  return (path) => index.has(path)
 }
 
 // A file at a commit: its text, or null when that commit does not hold it.
@@ -163,19 +168,6 @@ function textAt(root, rev, path) {
   const r = fileAtRevision(root, rev, path)
   if (r.failed) die(`could not read ${path} at ${rev} — ${r.reason}`)
   return r.present ? r.text : null
-}
-
-function manifestText(root, path, oldPath, version) {
-  if (version === '') return indexText(root, path) ?? '' // the index: what is being committed
-  if (version !== null) {
-    const r = fileAtRevision(root, version, oldPath)
-    // A revision that could not be read is not "this manifest declares nothing".
-    // That substitution is the difference between a new dependency and no new
-    // dependency, made silently.
-    if (r.failed) die(`could not read ${oldPath} at ${version} — ${r.reason}`)
-    return r.present ? r.text : '' // deleted, or new here: declares nothing
-  }
-  return contentOf(root, path, false) ?? '' // deleted: declares nothing
 }
 
 // `--base` names a revision. An unresolvable one — a typo, a shallow clone, a
@@ -227,29 +219,33 @@ function hooksPathAt(root) {
 // a snapshot of the tree now, two trees, so an untracked file is already in the
 // second one and pre-session dirt is in both. omit's own directory is left out
 // by pathspec, so numstat and the patch still describe the same diff.
-// `diffRange` is a revision (against the working tree), '--cached', or a
-// { from, to } pair of commits — a commit's own change, which no working tree or
-// index takes part in. `ledger` lets a range check receipts once, not per commit.
-function collect(diffRange, session = null, { lint: wantLint = true, ledger: given = null } = {}) {
+// `diffRange` is a revision (against the working tree) or '--cached'. `entries`
+// is the reviewed-fixture allowlist the change is judged by.
+// `heads` are the other parents of a merge being committed. It is then judged on
+// what the resolution itself brings: the lines that differ from EVERY parent. The
+// rest is the other branch's history, which incomingParts looks at. The net
+// count stays the change to HEAD.
+function collect(diffRange, session, { lint: wantLint = true, entries: allowed, heads = [] }) {
   const root = rootOrDie()
-  const pair = typeof diffRange === 'object'
   const staged = diffRange === '--cached'
-  if (!staged && !session && !pair) requireRevision(root, diffRange)
-  const range = session ? [session.tree, snapshotTree(root), '--', '.', ':(exclude).omit'] : pair ? [diffRange.from, diffRange.to] : [diffRange]
+  const parents = [staged ? 'HEAD' : session ? session.tree : diffRange, ...heads]
+  const result = heads.length ? writeIndexTree(root) : null
+  const change = changeOf(root, result ? parents.map((p) => [p, result]) : [session ? [session.tree, snapshotTree(root), '--', '.', ':(exclude).omit'] : [diffRange]])
 
+  const isPresent = presentIn(root, staged)
   const files = []
-  const binaries = []
   let added = 0
-  let countedAdded = 0
   let deleted = 0
-  for (const row of parseNumstat(git(root, ['diff', '--numstat', '-z', '-M', ...range]))) {
+  for (const row of change.rows) {
     if (row.added === '-') {
-      binaries.push(row) // git says binary — read it by content below
+      // git counts no lines for a file it calls binary. The patch is read as text,
+      // so what was added to it is scanned like any other line; a file that is
+      // gone has nothing left to scan.
+      if (isPresent(row.path)) files.push({ path: row.path, oldPath: row.oldPath, added: 0, deleted: 0, binary: true })
       continue
     }
     files.push({ path: row.path, oldPath: row.oldPath, added: +row.added, deleted: +row.deleted })
     added += +row.added
-    countedAdded += +row.added
     deleted += +row.deleted
   }
 
@@ -258,77 +254,48 @@ function collect(diffRange, session = null, { lint: wantLint = true, ledger: giv
   // between auditing the change and auditing only the part that got staged.
   // Excluded from the staged range — a gate judges what is being committed, and
   // an untracked file is not in the commit.
-  const untracked = new Map()
-  if (!staged && !session && !pair) {
-    for (const path of git(root, ['ls-files', '--others', '--exclude-standard']).split('\n').filter(Boolean)) {
-      if (path.startsWith('.omit/')) continue // omit's own ledger, not the change
-      const lines = readLines(root, path)
-      if (!lines) continue // no text to count: a binary file adds no line to scan
-      untracked.set(path, lines)
-      files.push({ path, oldPath: path, added: lines.length, deleted: 0 })
-      added += lines.length
+  const own = { files: change.files }
+  const found = { hazards: [], allowlisted: [], footnotes: 0, loadBearing: 0 }
+  const scan = (entries) => {
+    const { hazards, allowlisted } = judge(entries, allowFor(allowed))
+    for (const h of hazards) found.hazards.push(h)
+    for (const h of allowlisted) found.allowlisted.push(h)
+    for (const { text } of entries) {
+      if (/omitted:/.test(text)) found.footnotes++
+      if (/load-bearing:/.test(text)) found.loadBearing++
+    }
+  }
+  scan(change.entries)
+  if (!staged && !session) {
+    for (const { path, text, binary, error } of untrackedFiles(root)) {
+      if (error) die(`could not read ${showPath(path)} — ${error}`)
+      const lines = splitLines(text)
+      // A binary file is scanned like any other, and git counts no lines for it.
+      files.push({ path, oldPath: path, added: binary ? 0 : lines.length, deleted: 0, ...(binary && { binary }) })
+      own.files.push({ path, from: [path] })
+      scan(lines.map((line, i) => ({ path, line: i + 1, text: line })))
+      if (!binary) added += lines.length
     }
   }
 
-  const patch = git(root, ['diff', '-M', ...range])
-  const patchAdded = addedLinesOf(patch)
-  // numstat and the patch describe the same diff, so their added-line totals have
-  // to agree. If they do not, part of the change went unread — and "scanned
-  // nothing" must not be able to render as "found nothing".
-  if (patchAdded.length !== countedAdded) {
-    die(`the diff reports ${countedAdded} added lines but only ${patchAdded.length} could be read — refusing to report a verdict on a change that could not be read in full`)
-  }
-
-  const addedLines = [...patchAdded]
-  for (const lines of untracked.values()) addedLines.push(...lines)
-  // The injection rules skip docs, vendored and generated files; secrets and TLS
-  // bypass read every added line. `codeLines` is the subset the injection rules see.
-  const codeLines = addedLinesOf(patch, (p) => !isInjectionExempt(p))
-  for (const [path, lines] of untracked) if (!isInjectionExempt(path)) codeLines.push(...lines)
-
-  // numstat calls a path binary: either it is one, or an attribute says so — and
-  // the second is a way to erase a file from the scan. `src/config.js -diff` in
-  // .git/info/attributes makes numstat report `-` and the patch carry no `+`
-  // lines, so a committed secret renders as hazards: 0. The content is read
-  // directly instead: how git chose to represent a file is a formatting decision,
-  // and it must not decide whether the file is examined.
-  for (const b of binaries) {
-    const text = pair ? textAt(root, diffRange.to, b.path) : contentOf(root, b.path, staged)
-    if (text === null) continue // gone from the index, or deleted: nothing left to scan
-    files.push({ path: b.path, oldPath: b.oldPath, added: 0, deleted: 0, binary: true })
-    addedLines.push(...splitLines(text))
-    if (!isInjectionExempt(b.path)) codeLines.push(...splitLines(text))
-  }
-
-  // Dependencies are compared as parsed sets between the two revisions, so a
-  // minified manifest is read the same as a pretty-printed one.
-  const newDeps = []
-  for (const f of files.filter((f) => isManifest(f.path))) {
-    const before = pair ? textAt(root, diffRange.from, f.oldPath) ?? '' : manifestText(root, f.path, f.oldPath, staged ? 'HEAD' : session ? session.tree : diffRange)
-    const after = pair ? textAt(root, diffRange.to, f.path) ?? '' : manifestText(root, f.path, f.path, staged ? '' : null)
-    newDeps.push(...addedDeps(f.path, before, after).map((dep) => ({ dep, manifest: f.path })))
-  }
+  const newDeps = newDepsOf(own.files, (i, path) => textAt(root, parents[i], path), (path) => contentOf(root, path, staged))
 
   // Dependency-shaped files omit cannot parse — setup.py, build.gradle, a csproj.
   // A dependency added to one of those is invisible here, and an invisible
   // dependency renders as `new deps: 0 ✅`, which is a claim about a file nobody
   // read. It is reported, never failed: plenty of repos carry these for reasons
   // that have nothing to do with a dependency.
-  const unparsed = [...new Set(files.map((f) => f.path).filter((p) => unparsedDependencyFile(p)))].sort()
-
-  const hazards = [...findHazards(addedLines).filter((h) => h.type !== 'injection'), ...findHazards(codeLines).filter((h) => h.type === 'injection')]
-  const footnotes = addedLines.filter((l) => /omitted:/.test(l)).length
-  const loadBearing = addedLines.filter((l) => /load-bearing:/.test(l)).length
+  const unparsed = [...new Set(own.files.map((f) => f.path).filter((p) => unparsedDependencyFile(p)))].sort()
 
   // A new dependency is cited only by a VERIFIED new-dep receipt. A ledger line
   // that merely names the dep is an assertion, and assertions are the thing this
   // mechanism exists to stop accepting.
-  const ledger = given ?? ledgerForChange(root, staged)
-  const uncitedDeps = newDeps.filter((d) => ledger.citations.get(d.dep)?.status !== 'verified')
+  const ledger = ledgerForChange(root, staged)
+  const uncitedDeps = uncited(newDeps, ledger)
 
   // The gate lints the index, an audit lints the working tree; null is "not asked".
-  const changed = files.map((f) => f.path)
-  const lint = !wantLint ? null : staged ? lintIndex(root, changed) : lintFiles(root, changed.filter((p) => existsSync(join(root, p))))
+  const changed = own.files.map((f) => f.path)
+  const lint = !wantLint ? null : staged ? lintIndex(root, changed.filter(isPresent)) : lintFiles(root, changed.filter((p) => existsSync(join(root, p))))
 
   return {
     files,
@@ -341,13 +308,34 @@ function collect(diffRange, session = null, { lint: wantLint = true, ledger: giv
     ledgerInChange: ledger.inChange,
     receipts: summarize(ledger.results),
     receiptFailures: ledger.results.filter((r) => r.status === 'failed'),
-    hazards,
-    footnotes,
-    loadBearing,
+    ...found,
     lint,
     hooksPath: hooksPathAt(root),
   }
 }
+
+// What the rules say about the lines a change adds. The injection rules skip
+// docs, vendored and generated files; secrets and TLS bypass read every line.
+function judge(entries, allow) {
+  const allowlisted = []
+  const code = entries.filter((e) => e.path === null || !isInjectionExempt(e.path))
+  const hazards = [...findHazards(entries, null, { allow, suppressed: allowlisted }).filter((h) => h.type !== 'injection'), ...findHazards(code).filter((h) => h.type === 'injection')]
+  return { hazards, allowlisted }
+}
+
+// Dependencies are compared as parsed sets, so a minified manifest is read the
+// same as a pretty-printed one. A dependency is new when no parent declared it.
+// `before(i, path)` reads a manifest in parent i, `after(path)` in the result; a
+// manifest that is not there declares nothing.
+function newDepsOf(files, before, after) {
+  return files.filter((f) => isManifest(f.path)).flatMap(({ path, from }) => {
+    const text = after(path) ?? ''
+    const [first, ...rest] = from.map((old, i) => addedDeps(path, before(i, old) ?? '', text))
+    return first.filter((dep) => rest.every((deps) => deps.includes(dep))).map((dep) => ({ dep, manifest: path }))
+  })
+}
+
+const uncited = (deps, ledger) => deps.filter((d) => ledger.citations.get(d.dep)?.status !== 'verified')
 
 // A linter that never started is neither a pass nor a failure, and `ok` alone
 // cannot tell them apart: it stays true for `unavailable` (configured, nothing to
@@ -381,26 +369,43 @@ const summarize = (rs) => ({
   unverifiable: rs.filter((r) => r.status === 'unverifiable').length,
 })
 
+// A name in a PR comment: in code, so that `__tests__` is not bold, `<img>` is not
+// an image and `@scope/pkg` notifies nobody. The fence outgrows any backtick run.
+const codeSpan = (s) => {
+  const text = oneLine(s)
+  const fence = '`'.repeat(1 + Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length)))
+  const pad = /^`|`$/.test(text) ? ' ' : ''
+  return fence + pad + text + pad + fence
+}
+
+const where = (h) => `${h.commit ? `${h.commit.slice(0, 12)} ` : ''}${h.path === null ? '(unknown path)' : showPath(h.path)}:${h.line}`
+
 function render(r, fmt) {
   if (fmt === 'json') return JSON.stringify(r, null, 2)
   const binaries = r.files.filter((f) => f.binary).length
   const unparsed = r.unparsed ?? []
+  const name = fmt === 'markdown' ? codeSpan : (s) => s
   const rows = [
     `net: +${r.added} −${r.deleted} lines across ${r.files.length} file${r.files.length === 1 ? '' : 's'}${binaries ? ` (${binaries} binary — scanned by content, git counts no lines)` : ''}`,
     // "0" with a ✅ next to it is the overclaim: where a dependency-shaped file
     // omit cannot read changed, nothing was counted AND nothing could be.
     r.newDeps.length || unparsed.length === 0
-      ? `new deps: ${r.newDeps.length}${r.newDeps.length ? ': ' + r.newDeps.map((d) => d.dep).join(', ') : ' ✅'}${r.uncitedDeps.length ? ` (${r.uncitedDeps.length} without receipts ⚠)` : ''}`
+      ? `new deps: ${r.newDeps.length}${r.newDeps.length ? ': ' + r.newDeps.map((d) => name(d.dep)).join(', ') : ' ✅'}${r.uncitedDeps.length ? ` (${r.uncitedDeps.length} without receipts ⚠)` : ''}`
       : `new deps: 0 (${unparsed.length} dependency-shaped file${unparsed.length === 1 ? '' : 's'} not parsed)`,
     `hazards: ${r.hazards.length === 0 ? '0 ✅' : r.hazards.map((h) => `${h.type}:${h.rule}`).join(', ') + ' ⛔'}`,
+    // Where each one is and why: path:line, the rule, a short reason. Never the
+    // line itself: this is printed to terminals, CI logs and PR comments.
+    ...r.hazards.map((h) => `  ${name(where(h))}  ${h.type} [${h.rule}] ${h.reason}`),
+    ...(r.allowlisted ?? []).map((s) => `  ${name(where(s))}  allowlisted [${s.rule}] by ${ALLOWLIST} line ${s.allowlist.at}: ${name(s.allowlist.reason)}`),
     `footnotes: ${r.footnotes} recorded · load-bearing: ${r.loadBearing} marked`,
     `receipts: ${r.receipts.total === 0 ? 'none recorded' : `${r.receipts.verified}/${r.receipts.total} verified${r.receipts.failed ? ` · ${r.receipts.failed} FAILED ⛔` : ''}${r.receipts.unverifiable ? ` · ${r.receipts.unverifiable} unverifiable ⚠` : ''}`}`,
     `lint: ${lintLine(r.lint)}`,
   ]
-  if (unparsed.length) rows.push(`unparsed deps: ${unparsed.join(', ')} — dependency-shaped, omit does not parse ${unparsed.length === 1 ? 'it' : 'them'} ⚠`)
-  if (r.hooksPath) rows.push(`hooks: core.hooksPath=${r.hooksPath.value} (set in ${r.hooksPath.origin}) — the pre-commit gate installed here is NOT the hook git runs ⛔`)
-  if (fmt === 'markdown') return `### omit verdict\n\n${rows.map((x) => `- ${x}`).join('\n')}\n`
-  return `omit verdict\n────────────\n${rows.join('\n')}`
+  if (unparsed.length) rows.push(`unparsed deps: ${unparsed.map((p) => name(showPath(p))).join(', ')} — dependency-shaped, omit does not parse ${unparsed.length === 1 ? 'it' : 'them'} ⚠`)
+  if (r.hooksPath) rows.push(`hooks: core.hooksPath=${name(r.hooksPath.value)} (set in ${name(r.hooksPath.origin)}) — the pre-commit gate installed here is NOT the hook git runs ⛔`)
+  // One row, one line: file and dependency names are the change's own text.
+  if (fmt === 'markdown') return `### omit verdict\n\n${rows.map((x) => `- ${oneLine(x)}`).join('\n')}\n`
+  return `omit verdict\n────────────\n${rows.map(oneLine).join('\n')}`
 }
 
 function audit(args) {
@@ -419,8 +424,13 @@ function audit(args) {
     session = readBaseline(rootOrDie())
     if (!session) die('no session baseline recorded — the SessionStart hook writes one (omit hook install claude). Use --base <ref> instead.')
   }
-  const r = collect(base, session)
+  const root = rootOrDie()
+  if (!session) requireRevision(root, base)
+  const allowlist = allowlistFor(root, session ? 'HEAD' : base, contentOf(root, ALLOWLIST, false), 'the working tree')
+  const r = collect(base, session, { entries: allowlist.entries })
   console.log(render(r, fmt))
+  for (const n of allowlist.notes) console.error(n)
+  for (const s of r.allowlisted) console.error(allowlistNote(s))
   // exitCode, not exit(): a piped stdout is async, and exit() would cut the verdict off.
   if ((failOn === 'secret' && r.hazards.some((h) => h.type === 'secret')) || (failOn === 'hazard' && r.hazards.length)) process.exitCode = 1
   if (failOn === 'gate') {
@@ -462,14 +472,26 @@ const skipNote = (mode) => `omit gate: editorial checks (injection, new deps, re
 
 function gate(args) {
   const fmt = args.includes('--json') ? 'json' : 'text'
-  const range = args.indexOf('--range')
-  const baseIdx = args.indexOf('--base')
-  if (range !== -1 || baseIdx !== -1) return gateRange(args, fmt)
+  if (args.includes('--range') || args.includes('--base')) {
+    if (args.includes('--merge')) die('--merge judges the merge being committed, --range and --base judge commits already made; pick one')
+    return gateRange(args, fmt)
+  }
   const root = rootOrDie()
   const mode = readMode(cwd)
   const isAdopted = adopted(root)
   const editorial = mode !== 'off' && isAdopted
-  const r = collect('--cached', null, { lint: editorial })
+  const allowlist = allowlistFor(root, 'HEAD', indexText(root, ALLOWLIST), 'this commit')
+  const heads = mergeHeads(root, args.includes('--merge'))
+  const r = collect('--cached', null, { lint: editorial, entries: allowlist.entries, heads })
+  if (heads.length) {
+    const incoming = incomingParts(root, heads, allowlist.entries)
+    r.hazards = r.hazards.concat(incoming.hazards)
+    r.allowlisted = r.allowlisted.concat(incoming.allowlisted)
+    r.merge = { heads, incoming: incoming.count }
+  }
+  for (const n of allowlist.notes) console.error(n)
+  for (const s of r.allowlisted) console.error(allowlistNote(s))
+  if (r.merge) console.error(`omit: note: merge in progress: judged only on the lines that differ from every parent, plus ${r.merge.incoming} incoming commit(s) on no remote, scanned for secrets and TLS bypass.`)
   // Safety: enforced in every repo and every mode, `off` included. A shadowed
   // hooks directory is reported, not fatal: `core.hooksPath` is a legitimate
   // global setup, and failing every commit over it would be a false objection.
@@ -480,16 +502,39 @@ function gate(args) {
   if (!editorial && d.ok) (fmt === 'json' ? console.error : console.log)(skipNote(mode))
 }
 
+// A merge brings in commits this repo may never have gated: a branch committed
+// with --no-verify, or under an empty hooks path, reaches main through a merge
+// whose resolution adds nothing. So each commit the merge brings in that no
+// remote-tracking ref reaches is judged on its own change, for secrets and TLS
+// bypass only; the editorial rules belong to the branch. One a later commit
+// removed still counts, since pushing the merge publishes it. "Published" is
+// what the last fetch or push recorded: no network call is made here, and a
+// stale ref means more is scanned, except where the remote has since dropped it.
+// Any ref under refs/remotes/ counts, whoever wrote it: this is early feedback
+// for an honest repo, and `--range` in CI is the boundary.
+function incomingParts(root, heads, entries) {
+  const allow = allowFor(entries)
+  const commits = commitsIn(root, [...heads, '--not', 'HEAD', '--remotes'])
+  if (commits.length >= 1000) console.error(`omit: scanning ${commits.length} incoming commits that are on no remote…`)
+  const found = { count: commits.length, hazards: [], allowlisted: [] }
+  for (const { commit, entries: lines } of commitChanges(root, commits)) {
+    const part = judge(lines, allow)
+    for (const h of part.hazards) if (h.type !== 'injection') found.hazards.push({ ...h, commit, incoming: true })
+    for (const s of part.allowlisted) found.allowlisted.push({ ...s, commit })
+  }
+  return found
+}
+
 // Every commit in base..head, judged with the BASE revision's adoption and mode:
 // a change cannot loosen the gate that judges it by adding .omit/mode = off or by
 // deleting .omit/. The environment's OMIT_MODE and git config's omit.enforce are
 // not read either — only the base tree, so the same range gives the same verdict
 // on a laptop and in CI. Each commit is diffed against its first parent, so a
 // secret added in one commit and removed in the next still fails. A merge commit
-// is judged only on the lines it adds relative to ALL its parents (git's combined
-// diff), so a clean merge adds nothing and an incoming branch is not audited
-// twice; omitted: new dependencies introduced by a merge itself (a merge that
-// edits a manifest to add one) — add back if evil merges matter here.
+// is judged only on the lines it adds relative to ALL its parents, so a clean
+// merge adds nothing and an incoming branch is not audited twice. A dependency
+// counts for a merge when the result declares it and no parent does. The base's
+// .omit-allowlist applies; the head's is only checked.
 // The working tree must be the range's head: receipts and the linter read it.
 function gateRange(args, fmt) {
   const root = rootOrDie()
@@ -510,52 +555,98 @@ function gateRange(args, fmt) {
   const mode = parseMode(textAt(root, base, '.omit/mode')?.slice(0, 64))
   const editorial = mode !== 'off' && isAdopted
   const ledger = editorial ? ledgerForChange(root, false) : { inChange: true, results: [], citations: new Map() }
+  const allowlist = allowlistFor(root, base, textAt(root, head, ALLOWLIST), `the range head ${head.slice(0, 12)}`)
+  const allow = allowFor(allowlist.entries)
 
-  const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
-  const r = { hazards: [], uncitedDeps: [], receiptFailures: ledger.results.filter((x) => x.status === 'failed'), ledgerInChange: ledger.inChange, lint: null }
+  const r = { hazards: [], allowlisted: [], uncitedDeps: [], receiptFailures: ledger.results.filter((x) => x.status === 'failed'), ledgerInChange: ledger.inChange, lint: null }
   const changed = new Set()
-  const commits = git(root, ['rev-list', '--reverse', '--topo-order', `${base}..${head}`]).split('\n').filter(Boolean)
-  for (const commit of commits) {
-    const parents = git(root, ['rev-list', '--parents', '-n', '1', commit]).trim().split(' ').slice(1)
-    let part
-    if (parents.length > 1) {
-      const lines = mergeNovelLines(root, commit)
-      part = { hazards: [...findHazards(lines.all).filter((h) => h.type !== 'injection'), ...findHazards(lines.code).filter((h) => h.type === 'injection')], uncitedDeps: [], files: [] }
-    } else {
-      part = collect({ from: parents[0] ?? EMPTY_TREE, to: commit }, null, { lint: false, ledger })
-    }
-    r.hazards.push(...part.hazards.map((h) => ({ ...h, commit })))
-    r.uncitedDeps.push(...part.uncitedDeps)
-    for (const f of part.files) changed.add(f.path)
+  const commits = commitsIn(root, [`${base}..${head}`])
+  for (const { commit, parents, files, entries } of commitChanges(root, commits)) {
+    const part = judge(entries, allow)
+    for (const h of part.hazards) r.hazards.push({ ...h, commit })
+    for (const s of part.allowlisted) r.allowlisted.push({ ...s, commit })
+    if (editorial) r.uncitedDeps.push(...uncited(newDepsOf(files, (i, path) => (parents[i] ? textAt(root, parents[i], path) : null), (path) => textAt(root, commit, path)), ledger))
+    for (const f of files) changed.add(f.path)
   }
   // The linter reads the checked-out head, so only files that survive into it.
   if (editorial) r.lint = lintFiles(root, [...changed].filter((p) => existsSync(join(root, p))).sort())
 
   const d = decide(r, { mode, editorial, scope: 'in the range' })
   const verdict = verdictOf({ version, base, head, adopted: isAdopted, mode, exec: !execDisabled(), r, editorial }, d)
-  report({ d, verdict, fmt, text: `omit gate ${base.slice(0, 12)}..${head.slice(0, 12)}: ${commits.length} commit(s), mode ${mode}, ${isAdopted ? 'adopted' : 'not adopted'}, ${d.ok ? 'ok' : 'BLOCKED'}` })
+  for (const n of allowlist.notes) console.error(n)
+  for (const s of r.allowlisted) console.error(allowlistNote(s))
+  const rows = [`omit gate ${base.slice(0, 12)}..${head.slice(0, 12)}: ${commits.length} commit(s), mode ${mode}, ${isAdopted ? 'adopted' : 'not adopted'}, ${d.ok ? 'ok' : 'BLOCKED'}`]
+  for (const h of r.hazards.filter((h) => editorial || h.type !== 'injection')) rows.push(`  ${where(h)}  ${h.type} [${h.rule}] ${h.reason}`)
+  report({ d, verdict, fmt, text: rows.join('\n') })
   if (!editorial && d.ok) (fmt === 'json' ? console.error : console.log)(skipNote(mode))
 }
 
-// The lines a merge commit adds that none of its parents have: in git's combined
-// diff, a hunk line is new relative to every parent only when all of its leading
-// marker columns are '+'.
-function mergeNovelLines(root, commit) {
-  const all = []
-  const code = []
-  let path = null
-  let columns = 0
-  for (const l of git(root, ['diff-tree', '--cc', '-p', '--no-commit-id', '-r', commit]).split('\n')) {
-    if (l.startsWith('diff --cc ') || l.startsWith('diff --combined ')) {
-      path = l.replace(/^diff --(?:cc|combined) /, '')
-      columns = 0
-    } else if (l.startsWith('@@@')) columns = /^@+/.exec(l)[0].length - 1
-    else if (columns && l.slice(0, columns) === '+'.repeat(columns)) {
-      all.push(l.slice(columns))
-      if (!isInjectionExempt(path)) code.push(l.slice(columns))
+// The allowlist a change is judged by: the one committed in `rev`, never the
+// one the change itself carries. A change cannot loosen the gate that judges it,
+// so an entry added alongside the line it covers does not count for that
+// change. Locally that is a speed bump, not a boundary: `git commit --amend`
+// folds an entry committed a moment ago and the line into one commit. The
+// boundary is `--range`, judged by the base's allowlist, which blocks that
+// commit; under CI an entry and its line need two PRs.
+// `carried` is the file as the change leaves it (null when it is not there), and
+// it has to parse: a malformed file must not be committed. A judging copy that is
+// already malformed makes no exceptions, which is stricter and never looser.
+// Refusing to go on there would also block the commit that repairs it.
+function allowlistFor(root, rev, carried, source) {
+  const judging = textAt(root, rev, ALLOWLIST)
+  const notes = []
+  if (carried !== null) {
+    try {
+      parseAllowlist(carried)
+    } catch (e) {
+      if (!(e instanceof AllowlistError)) throw e
+      die(`${e.message} (in ${source}). A malformed allowlist blocks every commit; it is never skipped. Fix the entry.`)
     }
+    if (carried !== judging) notes.push(`omit: note: ${ALLOWLIST} changes in ${source} are checked but take effect only once committed; this change is judged by the committed allowlist.`)
   }
-  return { all, code }
+  try {
+    return { entries: parseAllowlist(judging ?? ''), notes }
+  } catch (e) {
+    if (!(e instanceof AllowlistError)) throw e
+    notes.push(`omit: note: the committed ${ALLOWLIST} is malformed, so no exception applies to this change: ${e.message}`)
+    return { entries: [], notes }
+  }
+}
+
+const allowlistNote = (s) => `omit: note: ${where(s)} [${s.rule}] allowlisted by ${ALLOWLIST} line ${s.allowlist.at}: ${oneLine(s.allowlist.reason)}`
+
+// The other parents of a merge being committed (MERGE_HEAD, one line per parent
+// for an octopus), or [] when no merge is in progress. A merge with no conflict
+// is committed by `git merge` itself, which runs pre-merge-commit and not
+// pre-commit, before it writes MERGE_HEAD; there the parents are the commits
+// named by the GITHEAD_<hash> variables git sets for the merge.
+// load-bearing: those variables are read only when the hook says it is that one
+// (`omit gate --merge`). Anyone can set a variable, and on an ordinary commit it
+// would make every staged line look like some parent's.
+function mergeHeads(root, fromMergeHook) {
+  const path = resolve(root, git(root, ['rev-parse', '--git-path', 'MERGE_HEAD']).trim())
+  const named = Object.keys(process.env).map((k) => /^GITHEAD_([0-9a-f]{40,64})$/.exec(k)?.[1]).filter(Boolean)
+  let text = ''
+  try {
+    text = readFileSync(path, 'utf8')
+  } catch (e) {
+    if (e.code !== 'ENOENT') die(`could not read ${path} — ${e.message}`)
+    if (fromMergeHook) text = named.join('\n')
+    else if (named.length) console.error('omit: note: git may be making a merge here (GITHEAD_ is set), but this hook did not say so, and it is judged as an ordinary commit, every incoming line included. Run `omit gate --merge` from pre-merge-commit; `omit hook install` sets that up. If it already has, pre-merge-commit also runs pre-commit: have both run a script without the gate instead.')
+  }
+  const heads = text.split('\n').map((s) => s.trim()).filter(Boolean)
+  for (const h of heads) {
+    if (!probe(root, ['rev-parse', '--verify', '--quiet', `${h}^{commit}`]).ok) die(`the merge names ${h}, which is not a commit this repo can resolve — refusing to judge a merge whose parents cannot be read`)
+  }
+  return heads
+}
+
+// The index as a tree, so the merge being committed can be diffed against its
+// parents. Fails while a conflict is unresolved, and so does the commit.
+function writeIndexTree(root) {
+  const r = probe(root, ['write-tree'])
+  if (!r.ok) die(`a merge is in progress and the index cannot be read as one tree (${r.reason}) — resolve and stage every conflict first`)
+  return r.out.trim()
 }
 
 function check(files) {
@@ -565,9 +656,9 @@ function check(files) {
   }
   let bad = false
   for (const f of files) {
-    const findings = findHazards(readFileSync(f, 'utf8').split('\n'))
+    const findings = findHazards(readFileSync(f, 'utf8').split('\n'), f)
     for (const h of findings) {
-      console.log(`${f}:${h.line}  ${h.type}  [${h.rule}]  ${h.text}`)
+      console.log(`${showPath(f)}:${h.line}  ${h.type}  [${h.rule}]  ${h.reason}`)
       bad = true
     }
   }
@@ -736,9 +827,11 @@ function hookInstallCodex(options = [], host = 'codex') {
 // hooks manager, a shared hooks repo), so writing there would install ONE
 // pre-commit gate for EVERY repository on the machine when the user asked to
 // gate this one. `hookInstall` reports the shadowing instead and leaves that
-// choice to the user.
+// choice to the user. In a linked worktree `.git` is a file, and git runs the
+// hooks of the repository it belongs to: hence the common directory. (`--git-path
+// hooks` would answer with `core.hooksPath`.)
 function hooksDir() {
-  return join('.git', 'hooks')
+  return join(git(cwd, ['rev-parse', '--git-common-dir']).trim(), 'hooks')
 }
 
 // `core.hooksPath` and the file it came from, or null when it is not set.
@@ -749,14 +842,19 @@ function hooksPathShadow() {
   return value ? { origin, value } : null
 }
 
+// Git runs pre-commit for a commit you make, and pre-merge-commit for a merge it
+// commits itself. The second one says so (`--merge`): its parents are in the
+// environment, where omit reads them only when told.
+const GATED = [
+  { name: 'pre-commit', flag: '', covers: 'every commit now passes the omit gate, whatever agent wrote it' },
+  { name: 'pre-merge-commit', flag: ' --merge', covers: 'so does a merge git commits itself, with the commits it brings in' },
+]
+
 function hookInstall() {
   if (!existsSync('.git')) {
     console.error('omit: not a git repository')
     process.exit(1)
   }
-  const dir = hooksDir()
-  const hookPath = join(dir, 'pre-commit')
-  const existing = existsSync(hookPath) ? readFileSync(hookPath, 'utf8') : null
   // A bare `omit` on PATH skips npx's ~3s start and works offline; npx at this
   // exact version is the fallback. Either spelling counts as an installed gate.
   const onPath = (process.env.PATH ?? '').split(delimiter).some((d) => {
@@ -768,39 +866,121 @@ function hookInstall() {
     }
   })
   const gateCmd = onPath ? 'omit gate' : `npx -y @sriinnu/omit@${version} gate`
-  const GATE = /(?:npx -y @sriinnu\/omit(?:@[\w.-]+)?|(?<![\w@/.-])omit) gate\b/g
-  if (existing !== null && GATE.test(existing)) {
-    // An older pin keeps running that version's gate: move it to this one.
-    const pinned = existing.replace(GATE, () => gateCmd)
-    if (pinned === existing) return console.log(`skip  pre-commit gate already installed at ${hookPath}`)
-    writeFileSync(hookPath, pinned)
-    return console.log(`updated ${hookPath}: the pre-commit gate now runs omit ${version}`)
+  const dir = hooksDir()
+  const paths = GATED.map((h) => join(dir, h.name))
+  // Checked before anything is written: writing through the link would create the
+  // file it names, and that may be the other hook.
+  for (const p of [dir, ...paths]) {
+    if (!existsSync(p) && lstatSync(p, { throwIfNoEntry: false })) die(`${p} is a link to something that is not there. Remove the link or restore what it points to, then run this again.`)
+  }
+  const same = paths.every((p) => existsSync(p)) && new Set(paths.map((p) => `${statSync(p).dev}:${statSync(p).ino}`)).size === 1
+  // git's own sample does this. A gate in each would judge the merge twice, the
+  // second time as an ordinary commit, every incoming line included.
+  if (!same && existsSync(paths[1]) && runsPreCommit(readFileSync(paths[1], 'utf8'))) {
+    die(`${paths[1]} runs the pre-commit hook, and the gate in that one would judge a merge as an ordinary commit. Nothing was installed. Move what pre-commit does besides the gate into a script of its own, have both hooks run that script, and run this again.`)
+  }
+  mkdirSync(dir, { recursive: true })
+  const refused = same ? [installShared(paths, gateCmd)].filter(Boolean) : GATED.map((h, i) => installGate(paths[i], h, gateCmd)).filter(Boolean)
+  const shadow = hooksPathShadow()
+  if (shadow) {
+    console.log(
+      `\n⚠ core.hooksPath is set to ${shadow.value} (${shadow.origin}), so git will not run ${paths.join(' or ')}.\n` +
+        '  omit installs into the repository, not into a global hooks directory: one gate for every\n' +
+        '  repo on this machine is not what "install the gate here" means.\n' +
+        `  To make these gates effective here:   git config core.hooksPath ${dir}\n` +
+        `  To use your global directory instead, add one line to each of these files:\n` +
+        GATED.map((h) => `    ${shadow.value}/${h.name}:   ${gateCmd}${h.flag} || exit 1`).join('\n')
+    )
+  }
+  if (refused.length) die(refused.join('\n'))
+}
+
+// A gate command as omit writes it, bare or pinned.
+const GATE = String.raw`(?:npx -y @sriinnu\/omit(?:@[\w.-]+)?|(?<![\w@/.-])omit) gate\b`
+// Not in a comment, and not in what a script prints: a gate that is only mentioned does not run.
+const IN_CODE = String.raw`(?<=^(?!\s*#).*)(?<!\b(?:echo|printf)\b[^;&|\n]*)`
+
+// Whether a hook runs the `pre-commit` beside it. Scripts name their own folder in
+// many ways, so each is reduced to one mark, `@`, through variables too. What is
+// left to look for is `@/pre-commit`, or `./pre-commit` after a `cd` to `@`. A script
+// of the repository's own that is also called pre-commit is not it. A way this misses
+// shows at the next merge: the gate says that it was judged as a commit or, when the
+// hook went to its own folder first, that this is not a git repository.
+function runsPreCommit(script) {
+  const marked = (text) => text
+    .replaceAll('@git/hooks', '@')
+    .replace(/\bcd (?:-\S+ )*@ ?(?:&&|;) ?pwd\b(?: -P)?/g, '@')
+    .replace(/\bdirname (?:-- )?@/g, '') // the folder above it
+  let code = marked(script
+    .replace(/[ \t]+/g, ' ')
+    .replace(/(?:^|\s)#.*$|\b(?:echo|printf)\b[^;&|\n]*/gm, '')
+    .replace(/ ?[&\d]?>>? ?(?:&\d|[^\s;&|)`]+)/g, '') // where output goes
+    .replace(/\$\( ?| ?\)|["'`({}@]/g, '')
+    .replace(/\bdirname (?:(?!dirname)[^;&|\n])*?\$(?:0|BASH_SOURCE)\b(?:\[0\])?|\$(?:0|BASH_SOURCE(?:\[0\])?)%\/\*|--git-path hooks\b/g, '@')
+    .replace(/\$GIT_DIR\b|--(?:absolute-)?git-(?:common-)?dir\b|\.git\b/g, '@git'))
+  // Each round takes one assignment out, so this ends.
+  for (let set; (set = /\b(\w+)=[^;&|\n]*?(@(?:git)?) ?(?=[;&|\n]|$)/.exec(code)); ) {
+    code = marked(code.replace(set[0], '').replace(new RegExp(`\\$${set[1]}\\b`, 'g'), set[2]))
+  }
+  return /(?:@\/|\bgit hook run (?:--\S+ )*)pre-commit(?![\w./-])/.test(code) || /\bcd [^;&|\n]*@(?=[\s;&|])[^]*[\s;&|](?:\.\/|(?:ba)?sh )pre-commit(?![\w./-])/.test(code)
+}
+
+// git ignores a hook that is not executable, so a gate in one is not installed.
+function madeExecutable(path) {
+  try {
+    accessSync(path, constants.X_OK)
+    return false
+  } catch {
+    chmodSync(path, 0o755)
+    return true
+  }
+}
+
+// One script behind both hook names cannot be told which hook it is by a flag
+// written into it: with `--merge` it would trust the environment on every commit.
+// It has to ask `$0`, in a line its owner adds; once there, that line is kept current.
+function installShared(paths, gateCmd) {
+  const line = `case "$0" in *pre-merge-commit) ${gateCmd} --merge || exit 1;; *) ${gateCmd} || exit 1;; esac`
+  const existing = readFileSync(paths[0], 'utf8')
+  const asked = new RegExp(String.raw`${IN_CODE}case "\$0" in \*pre-merge-commit\) ${GATE} --merge \|\| exit 1;; \*\) ${GATE} \|\| exit 1;; esac`, 'm')
+  if (!asked.test(existing)) {
+    return `${paths[0]} and ${paths[1]} are the same file, and the gate needs to know which hook is running. Add this to it by hand, before anything else:\n  ${line}`
+  }
+  const current = existing.replace(asked, () => line)
+  if (current !== existing) writeFileSync(paths[0], current)
+  const fixed = madeExecutable(paths[0])
+  console.log(`${current === existing && !fixed ? 'skip ' : 'updated'} ${paths.join(' and ')} are one file, and ${current !== existing ? `its gate now runs omit ${version}` : fixed ? 'it is executable now: git ignored it before' : 'its gate is already installed'}`)
+}
+
+// Puts the gate into one hook file, or returns why it could not.
+function installGate(hookPath, { name, flag, covers }, gateCmd) {
+  const existing = existsSync(hookPath) ? readFileSync(hookPath, 'utf8') : null
+  const gate = new RegExp(String.raw`${IN_CODE}${GATE}(?: --merge\b)?`, 'gm')
+  if (existing !== null && existing.search(gate) !== -1) {
+    // An older pin keeps running that version's gate, and a line from before
+    // `--merge` does not say which hook it is in: move it to this one.
+    const current = existing.replace(gate, () => gateCmd + flag)
+    if (current !== existing) writeFileSync(hookPath, current)
+    const fixed = madeExecutable(hookPath)
+    if (current !== existing) console.log(`updated ${hookPath}: the ${name} gate now runs omit ${version}`)
+    else if (fixed) console.log(`updated ${hookPath}: it is executable now, git ignored it before`)
+    else console.log(`skip  ${name} gate already installed at ${hookPath}`)
+    return
   }
   // Pinned: an unpinned npx runs whatever is latest on the registry at commit time.
-  const line = `${gateCmd} || exit 1\n`
+  const line = `${gateCmd}${flag} || exit 1\n`
   if (existing === null) {
     writeFileSync(hookPath, '#!/bin/sh\n' + line)
   } else {
     // First, right after the shebang: appended, it never runs behind an existing `exit 0`.
     const shebang = /^#!.*\n?/.exec(existing)?.[0] ?? ''
     if (shebang && !/\b(?:sh|bash|dash|zsh)\b/.test(shebang)) {
-      die(`${hookPath} is not a shell script (${shebang.trim()}). Run this from it before anything else:\n  ${line}`)
+      return `${hookPath} is not a shell script (${shebang.trim()}). Run this from it before anything else:\n  ${line}`
     }
     writeFileSync(hookPath, shebang + (shebang.endsWith('\n') || !shebang ? '' : '\n') + line + existing.slice(shebang.length))
   }
   chmodSync(hookPath, 0o755)
-  console.log(`wrote ${hookPath}: every commit now passes the omit gate, whatever agent wrote it`)
-  const shadow = hooksPathShadow()
-  if (shadow) {
-    console.log(
-      `\n⚠ core.hooksPath is set to ${shadow.value} (${shadow.origin}), so git will not run ${hookPath}.\n` +
-        '  omit installs into the repository, not into a global hooks directory: one gate for every\n' +
-        '  repo on this machine is not what "install the gate here" means.\n' +
-        `  To make this gate effective here:   git config core.hooksPath .git/hooks\n` +
-        `  To use your global directory instead, add this line to ${shadow.value}/pre-commit:\n` +
-        `    ${gateCmd} || exit 1`
-    )
-  }
+  console.log(`wrote ${hookPath}: ${covers}`)
 }
 
 // The manifests the working tree change touches, tracked or not. `verify` needs
@@ -961,7 +1141,7 @@ try {
   else if (cmd === 'init') rest[0] === '--check' ? initCheck() : init(rest[0])
   else if (targets[cmd]) init(cmd) // back-compat: `omit cursor`
   else {
-    console.error('usage: omit <init [--check]|audit [--fail-on <none|secret|hazard|gate>]|check|gate [--range <base>..<head>] [--json]|lint|guard|leak|verify|mode|codemode|context|doctor [--json]|hook install [codex|claude|ribhu] [--context]|hook run <hook>>')
+    console.error('usage: omit <init [--check]|audit [--fail-on <none|secret|hazard|gate>]|check|gate [--merge|--range <base>..<head>] [--json]|lint|guard|leak|verify|mode|codemode|context|doctor [--json]|hook install [codex|claude|ribhu] [--context]|hook run <hook>>')
     process.exit(cmd ? 1 : 0)
   }
 } catch (e) {

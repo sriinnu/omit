@@ -10,11 +10,12 @@
 // no sentinel.
 import { readFileSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
-import { git, fileAtRevision, repoRelPath, repoRootStrict, addedLinesOf } from '../lib/git.mjs'
+import { git, fileAtRevision, repoRelPath, repoRootStrict, addedLinesOf, PLAIN_DIFF } from '../lib/git.mjs'
 import { findHazards } from '../lib/hazards.mjs'
 import { patchPaths } from '../lib/patch-paths.mjs'
 import { proposedLines } from '../lib/proposed.mjs'
 import { object } from '../lib/mode.mjs'
+import { showPath } from '../lib/show.mjs'
 import { TLS_FIX } from '../lib/tls.mjs'
 
 if (process.env.OMIT_OFF === '1') process.exit(0)
@@ -30,7 +31,7 @@ const block = (message) => {
 // ledger holds `run` snippets, and it is not the change under review. Not from
 // the secret rules: a key written to .omit/ is still a key in the repo.
 const inOmitDir = (p) => /^\.omit[\\/]/.test(p)
-const scan = (lines, rel) => (inOmitDir(rel) ? findHazards(lines).filter((f) => f.type === 'secret') : findHazards(lines))
+const scan = (lines, rel) => (inOmitDir(rel) ? findHazards(lines, rel).filter((f) => f.type === 'secret') : findHazards(lines, rel))
 
 // A file we cannot read as text has no added lines to scan: a deleted file
 // (ENOENT) or a directory (EISDIR) is not content. Anything else is a real
@@ -56,7 +57,7 @@ function addedLines(abs, rel, root) {
   // edit's), and treating it as an empty file would scan nothing at all.
   if (head.failed) throw new Error(`git could not read ${rel} at HEAD (${head.reason}) — the added lines could not be isolated`)
   if (!head.present) return readLines(abs)
-  return addedLinesOf(git(root, ['diff', 'HEAD', '--', rel]))
+  return addedLinesOf(git(root, ['--literal-pathspecs', 'diff', ...PLAIN_DIFF, 'HEAD', '--', rel]))
 }
 
 // The shapes of a shell command that writes file content. This runs on EVERY Bash
@@ -117,7 +118,7 @@ try {
       const added = data.hook_event_name === 'PreToolUse'
         ? proposedLines(ti, readLines(abs).join('\n')) ?? []
         : typeof ti.new_source === 'string' ? ti.new_source.split('\n') : addedLines(abs, rel, root)
-      findings.push(...scan(added, rel ?? file))
+      for (const f of scan(added, rel ?? file)) findings.push(f)
     }
   } else if (data.tool_name !== 'apply_patch' && typeof ti.command === 'string' && WRITE_SHAPES.test(ti.command)) {
     const root = repoRootStrict(cwd)
@@ -130,9 +131,9 @@ try {
       const abs = resolve(cwd, raw)
       const rel = root === null ? null : repoRelPath(root, abs)
       if (rel === null) continue // outside the repo
-      findings.push(...scan(addedLines(abs, rel, root), rel))
+      for (const f of scan(addedLines(abs, rel, root), rel)) findings.push(f)
     }
-    findings = [...new Map(findings.map((f) => [`${f.type}:${f.rule}:${f.text}`, f])).values()]
+    findings = [...new Map(findings.map((f) => [`${f.type}:${f.rule}:${f.path}:${f.line}`, f])).values()]
   }
   if (findings.length === 0) process.exit(0)
 
@@ -140,10 +141,13 @@ try {
   const tls = findings.filter((f) => f.type === 'tls')
   const injections = findings.filter((f) => f.type === 'injection')
 
+  // Where and why, never what: a finding carries no text of its line. The line is
+  // counted in what the edit or command adds, not in the file on disk.
+  const where = (f) => (f.path ? `${showPath(f.path)}, added line ${f.line}` : `command line ${f.line}`)
   let msg = 'omit objects: hazards in this edit:\n'
-  for (const f of secrets) msg += `  SECRET  [${f.rule}] ${f.text}\n`
-  for (const f of tls) msg += `  TLS     [${f.rule}] ${f.text}\n`
-  for (const f of injections) msg += `  INJECT  [${f.rule}] ${f.text}\n`
+  for (const f of secrets) msg += `  SECRET  [${f.rule}] ${where(f)}: ${f.reason}\n`
+  for (const f of tls) msg += `  TLS     [${f.rule}] ${where(f)}: ${f.reason}\n`
+  for (const f of injections) msg += `  INJECT  [${f.rule}] ${where(f)}: ${f.reason}\n`
   msg += secrets.length
     ? 'Secrets never ship: move them to environment variables or a secrets manager and rotate any real key that was just written.\n'
     : ''

@@ -7,7 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -356,6 +356,202 @@ test('hook install writes a bare `omit gate` when omit is on PATH, and pinned np
   // Reinstalling where omit is gone moves the same line to the pinned fallback, not a second gate.
   assert.equal(cli(dir, ['hook', 'install'], undefined, { ...ENV, PATH: NO_OMIT }).status, 0)
   assert.match(readFileSync(hookPath, 'utf8'), /^#!\/bin\/sh\nnpx -y @sriinnu\/omit@[\w.-]+ gate \|\| exit 1\n$/)
+})
+
+test('hook install gates a merge too, and repairs a line that does not say which hook it is in', () => {
+  const { dir } = repo()
+  const at = (name) => join(dir, '.git', 'hooks', name)
+  const text = (name) => readFileSync(at(name), 'utf8')
+  const install = () => cli(dir, ['hook', 'install'], undefined, envWithOmit())
+  assert.equal(install().status, 0)
+  assert.equal(text('pre-commit'), '#!/bin/sh\nomit gate || exit 1\n')
+  assert.equal(text('pre-merge-commit'), '#!/bin/sh\nomit gate --merge || exit 1\n')
+  assert.equal((install().stdout.match(/already installed/g) ?? []).length, 2)
+  // Written by hand, or by an omit from before --merge; and the flag where it must not be.
+  writeFileSync(at('pre-merge-commit'), '#!/bin/sh\nomit gate || exit 1\necho mine\n')
+  writeFileSync(at('pre-commit'), '#!/bin/sh\nomit gate --merge || exit 1\n')
+  assert.equal(install().status, 0)
+  assert.equal(text('pre-merge-commit'), '#!/bin/sh\nomit gate --merge || exit 1\necho mine\n')
+  assert.equal(text('pre-commit'), '#!/bin/sh\nomit gate || exit 1\n')
+})
+
+test('hook install refuses one script behind both hook names, and leaves it alone', () => {
+  const { dir } = repo()
+  const mine = join(dir, 'my-hook')
+  writeFileSync(mine, '#!/bin/sh\necho mine\n')
+  mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+  for (const name of ['pre-commit', 'pre-merge-commit']) symlinkSync(mine, join(dir, '.git', 'hooks', name))
+  const r = cli(dir, ['hook', 'install'], undefined, envWithOmit())
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /case "\$0" in \*pre-merge-commit\) omit gate --merge \|\| exit 1;; \*\) omit gate \|\| exit 1;; esac/)
+  assert.equal(readFileSync(mine, 'utf8'), '#!/bin/sh\necho mine\n')
+})
+
+test('hook install keeps the line it asked for in a shared script, and does not count a comment', () => {
+  const { dir } = repo()
+  const at = (name) => join(dir, '.git', 'hooks', name)
+  mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+  const install = (env) => cli(dir, ['hook', 'install'], undefined, env)
+  const asked = 'case "$0" in *pre-merge-commit) omit gate --merge || exit 1;; *) omit gate || exit 1;; esac'
+  writeFileSync(at('pre-commit'), `#!/bin/sh\n# ${asked}\necho mine\n`, { mode: 0o755 })
+  symlinkSync('pre-commit', at('pre-merge-commit'))
+  assert.equal(install(envWithOmit()).status, 1) // only a comment says so
+  writeFileSync(at('pre-commit'), `#!/bin/sh\n  ${asked}\necho mine\n`)
+  const again = install(envWithOmit())
+  assert.equal(again.status, 0, again.stderr)
+  assert.match(again.stdout, /already installed/)
+  assert.equal(readFileSync(at('pre-commit'), 'utf8'), `#!/bin/sh\n  ${asked}\necho mine\n`)
+  // Where omit is gone, both halves of the line move to the pinned fallback.
+  assert.equal(install({ ...ENV, PATH: NO_OMIT }).status, 0)
+  assert.match(readFileSync(at('pre-commit'), 'utf8'), /^#!\/bin\/sh\n {2}case "\$0" in \*pre-merge-commit\) npx -y @sriinnu\/omit@[\w.-]+ gate --merge \|\| exit 1;; \*\) npx -y @sriinnu\/omit@[\w.-]+ gate \|\| exit 1;; esac\necho mine\n$/)
+  // The same for one hook: a gate in a comment is not a gate.
+  const other = repo().dir
+  const own = join(other, '.git', 'hooks', 'pre-commit')
+  mkdirSync(join(other, '.git', 'hooks'), { recursive: true })
+  writeFileSync(own, '#!/bin/sh\n# omit gate was here\necho mine\n')
+  assert.equal(cli(other, ['hook', 'install'], undefined, envWithOmit()).status, 0)
+  assert.equal(readFileSync(own, 'utf8'), '#!/bin/sh\nomit gate || exit 1\n# omit gate was here\necho mine\n')
+})
+
+test('hook install writes nothing through a link to a file or folder that is not there', () => {
+  for (const [link, to] of [['pre-merge-commit', 'pre-commit'], ['pre-commit', 'pre-merge-commit']]) {
+    const { dir } = repo()
+    mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+    symlinkSync(to, join(dir, '.git', 'hooks', link))
+    const r = cli(dir, ['hook', 'install'], undefined, envWithOmit())
+    assert.equal(r.status, 1)
+    assert.match(r.stderr, /is a link to something that is not there/)
+    assert.ok(!existsSync(join(dir, '.git', 'hooks', to)))
+  }
+  const { dir } = repo()
+  rmSync(join(dir, '.git', 'hooks'), { recursive: true, force: true })
+  symlinkSync('nowhere', join(dir, '.git', 'hooks'))
+  const r = cli(dir, ['hook', 'install'], undefined, envWithOmit())
+  assert.equal(r.status, 1)
+  assert.match(r.stderr, /hooks is a link to something that is not there/)
+})
+
+test('hook install does not gate a merge twice behind a hook that runs pre-commit', () => {
+  const sample = '#!/bin/sh\n. git-sh-setup\ntest -x "$GIT_DIR/hooks/pre-commit" &&\n        exec "$GIT_DIR/hooks/pre-commit"\n:\n'
+  for (const text of [sample, '#!/bin/sh\nexec "$(dirname "$0")/pre-commit"\n', '#!/bin/sh\nexec "${0%/*}/pre-commit"\n']) {
+    const { dir } = repo()
+    const at = (name) => join(dir, '.git', 'hooks', name)
+    mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+    writeFileSync(at('pre-merge-commit'), text)
+    const r = cli(dir, ['hook', 'install'], undefined, envWithOmit())
+    assert.equal(r.status, 1, text)
+    assert.match(r.stderr, /runs the pre-commit hook/)
+    assert.equal(readFileSync(at('pre-merge-commit'), 'utf8'), text)
+    assert.ok(!existsSync(at('pre-commit')), text) // half an install would be the state the message warns of
+  }
+  // The pre-commit framework is a program of that name, not the hook.
+  const { dir } = repo()
+  const framework = '#!/usr/bin/env bash\n# File generated by pre-commit: https://pre-commit.com\nexec pre-commit hook-impl --hook-type=pre-merge-commit\n'
+  mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+  writeFileSync(join(dir, '.git', 'hooks', 'pre-merge-commit'), framework)
+  assert.equal(cli(dir, ['hook', 'install'], undefined, envWithOmit()).status, 0)
+  assert.match(readFileSync(join(dir, '.git', 'hooks', 'pre-merge-commit'), 'utf8'), /^#!\/usr\/bin\/env bash\nomit gate --merge \|\| exit 1\n/)
+})
+
+test('hook install tells the pre-commit hook from a script of the same name', () => {
+  const { dir } = repo()
+  const at = (name) => join(dir, '.git', 'hooks', name)
+  mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+  const refused = (text) => {
+    writeFileSync(at('pre-merge-commit'), `#!/bin/sh\n${text}\n`)
+    return /runs the pre-commit hook/.test(cli(dir, ['hook', 'install'], undefined, envWithOmit()).stderr)
+  }
+  for (const text of [
+    'dir=$(dirname "$0"); exec "$dir/pre-commit"',
+    'DIR="$(cd "$(dirname "$0")" && pwd)"\nexec "${DIR}/pre-commit"',
+    'cd "$(dirname -- "$0")" && ./pre-commit',
+    'cd .git/hooks && ./pre-commit',
+    'exec sh .git/hooks/pre-commit',
+    'exec "$(git rev-parse --git-path hooks)/pre-commit"',
+    'H="$(git rev-parse --git-common-dir)/hooks"\n"$H/pre-commit" || exit 1',
+    'G=$(git rev-parse --git-dir)\nH="$G/hooks"\nexec "$H/pre-commit"',
+    'exec "${GIT_DIR:-$(git rev-parse --git-dir)}/hooks/pre-commit"',
+    'exec "$(git rev-parse --absolute-git-dir)/hooks/pre-commit"',
+    'test -x "$GIT_DIR/hooks/pre-commit" &&\n\texec "$GIT_DIR/hooks/pre-commit"\n:',
+    '"$(dirname "${BASH_SOURCE[0]}")/pre-commit"',
+    'DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"\n"$DIR/pre-commit"',
+    'D=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)\n. "$D/pre-commit"',
+    'exec "$(cd "$(dirname "$0")" && pwd)/pre-commit"',
+    'exec "$( cd "$( dirname "$0" )" && pwd )/pre-commit"',
+    '"$(dirname "$(readlink -f "$0")")/pre-commit"',
+    'd=`dirname "$0"`\n$d/pre-commit',
+    'exec "${0%/*}/pre-commit"',
+    'cd "$(dirname "$0")"; sh pre-commit',
+    'cd "$(dirname "$0")" && bash pre-commit',
+    'cd "$(git rev-parse --git-dir)/hooks" && ./pre-commit',
+    'cd "$(git rev-parse --git-path hooks)" && ./pre-commit',
+    'cd "$(git rev-parse --show-toplevel)/.git/hooks" && ./pre-commit',
+    'D=$(cd "$(dirname "$0")" >/dev/null && pwd)\n"$D/pre-commit"',
+    'D=$(cd "$(dirname "$0")" > /dev/null 2>&1 && pwd)\n"$D/pre-commit"',
+    'exec "$(cd -P "$(dirname "$0")" && pwd)/pre-commit"',
+    'exec "$(  cd "$(dirname "$0")"  &&\tpwd  )/pre-commit"',
+    'git hook run pre-commit',
+    'git hook run --ignore-missing pre-commit',
+    '"$(git rev-parse --show-toplevel 2>/dev/null)/.git/hooks/pre-commit"',
+    'H=`git rev-parse --git-dir 2>/dev/null`/hooks\n"$H/pre-commit"',
+  ]) assert.ok(refused(text), text)
+  for (const text of [
+    './scripts/hooks/pre-commit',
+    './pre-commit',
+    'exec "$(git rev-parse --show-toplevel)/scripts/hooks/pre-commit"',
+    'cd "$(dirname "$0")/../.." && ./pre-commit',
+    'ROOT="$(dirname "$0")/../.."\nexec "$ROOT/pre-commit"',
+    'ls .git/hooks; cd tools && ./pre-commit',
+    '.git/hooks/pre-commit.d/run',
+    'cd .git/hooks/../.. && ./pre-commit',
+    '# as .git/hooks/pre-commit does',
+    ': # as .git/hooks/pre-commit does',
+    'echo "see .git/hooks/pre-commit"',
+    '"$(dirname "$(dirname "$(dirname "$0")")")/pre-commit"',
+    '"$(dirname -- "$(dirname -- "$0")")/pre-commit"',
+    'D=$(dirname "$0")\nP=$(dirname "$D")\n"$P/pre-commit"',
+    'cd .git/hooks && ./pre-commit.d/run',
+    'cd "$(git rev-parse --show-toplevel)" && ./pre-commit',
+    'cd tools && ls .git/hooks && ./pre-commit',
+    'cd "$(git rev-parse --git-dir)/.." && ./pre-commit',
+    'cat tools/hook > .git/hooks/pre-commit',
+    'git hook run --ignore-missing pre-commit.d',
+    'D=$(dirname "$0")\nsh scripts/pre-commit "$D"',
+    'pre-commit run --hook-stage pre-merge-commit',
+    'HERE="$(cd "$(dirname "$0")" && pwd)"\nARGS+=(--hook-dir "$HERE" -- "$@")\nexec pre-commit "${ARGS[@]}"',
+  ]) assert.ok(!refused(text), text)
+})
+
+test('hook install makes a gate git would ignore executable, and does not count one a script prints', { skip: process.platform === 'win32' && 'no executable bit' }, () => {
+  const { dir } = repo()
+  const at = (name) => join(dir, '.git', 'hooks', name)
+  mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+  const runnable = () => (statSync(at('pre-commit')).mode & 0o111) !== 0
+  const install = () => cli(dir, ['hook', 'install'], undefined, envWithOmit()).stdout
+  writeFileSync(at('pre-commit'), '#!/bin/sh\nomit gate || exit 1\n', { mode: 0o644 })
+  assert.match(install(), /pre-commit: it is executable now/)
+  assert.ok(runnable())
+  assert.match(install(), /pre-commit gate already installed/)
+  writeFileSync(at('pre-commit'), '#!/bin/sh\necho "run omit gate by hand"\n')
+  install()
+  assert.equal(readFileSync(at('pre-commit'), 'utf8'), '#!/bin/sh\nomit gate || exit 1\necho "run omit gate by hand"\n')
+  // One script behind both names, with the right line.
+  rmSync(at('pre-merge-commit'))
+  writeFileSync(at('pre-commit'), '#!/bin/sh\ncase "$0" in *pre-merge-commit) omit gate --merge || exit 1;; *) omit gate || exit 1;; esac\ntest -x .git/hooks/pre-commit\n')
+  chmodSync(at('pre-commit'), 0o644)
+  symlinkSync('pre-commit', at('pre-merge-commit'))
+  assert.match(install(), /are one file, and it is executable now/)
+  assert.ok(runnable())
+})
+
+test('hook install in a linked worktree installs where git looks for that worktree', () => {
+  const { dir, run } = repo()
+  const linked = `${dir}-linked`
+  run(['worktree', 'add', '-q', '-b', 'other', linked])
+  const r = cli(linked, ['hook', 'install'], undefined, envWithOmit())
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(readFileSync(join(dir, '.git', 'hooks', 'pre-commit'), 'utf8'), '#!/bin/sh\nomit gate || exit 1\n')
+  assert.ok(existsSync(join(dir, '.git', 'hooks', 'pre-merge-commit')))
 })
 
 test('usability: doctor counts duplicates within one hooks file, not across agents', () => {

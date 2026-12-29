@@ -6,7 +6,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -324,6 +324,72 @@ test("a Final Draft pasting omit audit's real verdict passes", () => {
   assert.equal(r.status, 0, `the gate refused a draft pasting audit's own verdict:\n${r.stderr}`)
 })
 
+// Two shapes the two readers used to disagree on: a file git counts no lines for,
+// and a link, whose text is its target and not the file behind it.
+test('a Final Draft matches audit on a tree with a binary and a link', () => {
+  const { dir } = repo()
+  writeFileSync(join(dir, 'a.js'), 'one\ntwo\n')
+  writeFileSync(join(dir, 'x.bin'), '\0\nthree\n')
+  symlinkSync('a.js', join(dir, 'link'))
+  const cli = fileURLToPath(new URL('../bin/omit.mjs', import.meta.url))
+  const verdict = spawnSync('node', [cli, 'audit'], { cwd: dir, encoding: 'utf8', env: ENV }).stdout
+  assert.match(verdict, /net: \+3 −0 lines across 3 files \(1 binary/)
+  const say = (text) => {
+    draft(dir, text)
+    return hook('final-draft-gate.mjs', { cwd: dir })
+  }
+  assert.equal(say(verdict).status, 0)
+  assert.equal(say('files touched: 2\nlines: +3 −0\nnew dependencies: 0\n').status, 0)
+  assert.equal(say('files touched: 1\nlines: +3 −0\nnew dependencies: 0\n').status, 2)
+  assert.equal(say('files touched: 4\nlines: +3 −0\nnew dependencies: 0\n').status, 2)
+})
+
+test('a Final Draft matches audit when a binary went and another came, and on a UTF-16 manifest', () => {
+  const { dir, run } = repo()
+  writeFileSync(join(dir, 'old.bin'), '\0\nold\n')
+  writeFileSync(join(dir, 'a.js'), 'one\n')
+  run(['add', '-A'])
+  commit(run, 'base')
+  rmSync(join(dir, 'old.bin'))
+  writeFileSync(join(dir, 'new.bin'), '\0\nnew\n')
+  writeFileSync(join(dir, 'a.js'), 'one\ntwo\n')
+  writeFileSync(join(dir, 'requirements.txt'), Buffer.from('\ufeffleft-pad==1.0\r\n', 'utf16le'))
+  const cli = fileURLToPath(new URL('../bin/omit.mjs', import.meta.url))
+  const verdict = spawnSync('node', [cli, 'audit'], { cwd: dir, encoding: 'utf8', env: ENV }).stdout
+  assert.match(verdict, /net: \+1 −0 lines across 3 files \(2 binary/)
+  assert.match(verdict, /new deps: 1/)
+  draft(dir, verdict)
+  const r = hook('final-draft-gate.mjs', { cwd: dir })
+  assert.equal(r.status, 0, r.stderr)
+})
+
+test('a change of binary files only needs no Final Draft', () => {
+  const { dir } = repo()
+  writeFileSync(join(dir, 'x.bin'), '\0\nthree\n')
+  assert.equal(hook('final-draft-gate.mjs', { cwd: dir }).status, 0)
+  writeFileSync(join(dir, 'a.js'), 'one\n')
+  assert.equal(hook('final-draft-gate.mjs', { cwd: dir }).status, 2)
+  // Nor does one written after the draft make it old.
+  draft(dir, 'files touched: 1\nlines: +1 −0\nnew dependencies: 0\n')
+  const later = Date.now() / 1000 + 60
+  utimesSync(join(dir, 'x.bin'), later, later)
+  assert.equal(hook('final-draft-gate.mjs', { cwd: dir }).status, 0)
+  utimesSync(join(dir, 'a.js'), later, later)
+  assert.equal(hook('final-draft-gate.mjs', { cwd: dir }).status, 2)
+})
+
+test('the hazard sentinel reads the file it was told about, not one its name matches as a pattern', () => {
+  const { dir, run } = repo()
+  for (const name of ['a[b].js', 'ab.js']) writeFileSync(join(dir, name), 'one\n')
+  run(['add', '-A'])
+  commit(run, 'both')
+  writeFileSync(join(dir, 'ab.js'), `one\n${SECRET}\n`)
+  writeFileSync(join(dir, 'a[b].js'), 'one\ntwo\n')
+  const r = hook('hazard-sentinel.mjs', edit(dir, join(dir, 'a[b].js')))
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(hook('hazard-sentinel.mjs', edit(dir, join(dir, 'ab.js'))).status, 2)
+})
+
 // ---- A6: tool-event coverage ----
 test('hooks.json routes the file sentinels to NotebookEdit and to Bash', () => {
   const doc = JSON.parse(readFileSync(join(HOOKS, 'hooks.json'), 'utf8'))
@@ -370,6 +436,27 @@ test('an added line beginning with ++ is scanned, not dropped as a diff header',
   const r = hook('hazard-sentinel.mjs', edit(dir, join(dir, 'notes.md')))
   assert.equal(r.status, 2, r.stderr)
   assert.match(r.stderr, /aws-access-key/)
+})
+
+test('hazard-sentinel names where a secret is and why, never the line, and keeps the copied-field rule', () => {
+  const { dir } = repo()
+  const key = /"(.*)"/.exec(SECRET)[1]
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  writeFileSync(join(dir, 'src', 'client.ts'), 'export const o = {\n  apiKey: input.apiKey,\n}\n')
+  assert.equal(hook('hazard-sentinel.mjs', edit(dir, join(dir, 'src', 'client.ts'))).status, 0)
+  writeFileSync(join(dir, 'src', 'client.ts'), 'export const o = {\n  apiKey: apiKeyFromCaller,\n}\n')
+  const bare = hook('hazard-sentinel.mjs', edit(dir, join(dir, 'src', 'client.ts')))
+  assert.equal(bare.status, 2, bare.stderr)
+  assert.match(bare.stderr, /SECRET  \[unquoted-credential\] src\/client\.ts, added line 2: an unquoted literal assigned to a credential name/)
+  assert.ok(!bare.stderr.includes('apiKeyFromCaller'), 'the line itself was printed')
+  writeFileSync(join(dir, 'app.js'), `${SECRET}\n`)
+  const file = hook('hazard-sentinel.mjs', edit(dir, join(dir, 'app.js')))
+  assert.equal(file.status, 2, file.stderr)
+  assert.match(file.stderr, /SECRET  \[aws-access-key\] app\.js, added line 1: an AWS access key ID/)
+  const command = hook('hazard-sentinel.mjs', bash(dir, `cat > config.js <<'EOF'\n${SECRET}\nEOF`))
+  assert.equal(command.status, 2, command.stderr)
+  assert.match(command.stderr, /SECRET  \[aws-access-key\] command line 2: an AWS access key ID/)
+  for (const r of [file, command]) assert.ok(!r.stderr.includes(key) && !r.stdout.includes(key), 'the key itself was printed')
 })
 
 test('a file written with a redirect is scanned', () => {
